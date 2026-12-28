@@ -35,7 +35,7 @@ class Controls(Scenario):
         self.assertEqual(sent["chat_id"], PEER)
         self.assertNotIn("business_connection_id",sent)
         self.assertNotIn("reply_markup",sent)
-        self.assertIn(self.s["text"],sent["text"])
+        self.assertIn("ИИ-помощник",sent["text"])
         self.assertEqual(self.s["delivered"],1)
         self.cmd("/stop")
         self.assertFalse(self.s["away"])
@@ -160,15 +160,16 @@ class Controls(Scenario):
         self.cmd(value)
         self.assertIn("&lt;тег&gt; &amp;",self.api.last()["text"])
         self.tap("Сохранить")
+        self.tap("Только заготовка")
         self.go()
-        self.msg("СРОЧНО")
+        self.msg("Сообщение без особой пометки")
         self.assertEqual(self.api.auto()[0]["text"],"🤖 Автоответ Димы\n\n"+value)
         self.assertFalse(self.s["alerts"])
 
     def test_all_owner_pages_and_keyboard_limits(self):
         self.msg()
         pages = ("home link refresh status routes audience template add type preview settings limits "
-                 "manuals schedule hours modes ai tones sizes budgets privacy purge history:0 chats:0").split()
+                 "manuals schedule hours modes ai tones sizes budgets privacy purge history:0 chats:0 cloud demo continuous").split()
         for page in pages+[f"cat:{i}" for i in range(len(CATEGORIES))]+[f"p:{PEER}"]:
             with self.subTest(page=page):
                 self.cb(page)
@@ -183,6 +184,7 @@ class Controls(Scenario):
                         self.assertTrue(0<len(button["callback_data"].encode())<=64)
 
     def test_repeat_and_pause_settings(self):
+        self.cb("mode:fixed")
         self.cb("manual:300")
         self.cb("interval:60")
         self.go()
@@ -377,7 +379,7 @@ class Conversation(Scenario):
         self.msg("/ai проверь")
         self.finish()
         self.assertIn("недоступен",self.api.auto()[-1]["text"])
-        self.assertIn(self.s["text"],self.api.auto()[-1]["text"])
+        self.assertIn("ИИ-помощник",self.api.auto()[-1]["text"])
         self.assertIn("Сбой",self.s["ai_status"])
 
     def test_do_not_reply_after_owner_intervenes(self):
@@ -402,8 +404,11 @@ class Conversation(Scenario):
         self.msg("третье")
         self.finish()
         self.finish()
-        self.assertEqual(self.ai.reply.call_count,2)
-        self.assertIn("второе\nтретье",self.api.auto()[-1]["text"])
+        self.finish()
+        self.assertEqual(self.ai.reply.call_count,3)
+        self.assertIn("второе",self.api.auto()[-2]["text"])
+        self.assertIn("третье",self.api.auto()[-1]["text"])
+        self.assertEqual([q for q,a in self.ai.reply.call_args.args[1]],["первое","второе"])
 
     def test_poll_delivers_ai_after_empty_update(self):
         self.msg()

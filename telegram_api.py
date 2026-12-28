@@ -3,6 +3,7 @@ import json
 from http.client import HTTPException
 import re
 import secrets
+import time
 from urllib import error, request
 
 MB = 1024 * 1024
@@ -31,6 +32,7 @@ class Telegram:
         self._url = "https://api.telegram.org/bot" + token + "/"
         self._files = "https://api.telegram.org/file/bot" + token + "/"
         self._opener = request.build_opener(NoRedirect)
+        self._last_send = {}
 
     def _send(self, method, data, content_type, timeout=22):
         req = request.Request(self._url + method, data=data,
@@ -56,6 +58,15 @@ class Telegram:
         return obj["result"]
 
     def call(self, method, **params):
+        # Space bursts to a single destination instead of dropping messages.
+        if method == "sendMessage":
+            dest = (params.get("business_connection_id"), params["chat_id"])
+            now = time.monotonic()
+            delay = 1.02 - (now-self._last_send.get(dest, -2))
+            if delay > 0:
+                time.sleep(delay)
+            self._last_send = {k:v for k,v in self._last_send.items() if now-v < 2}
+            self._last_send[dest] = time.monotonic()
         return self._send(method, json.dumps(params, ensure_ascii=False).encode(),
                           "application/json", params.get("timeout", 0) + 22)
 

@@ -29,6 +29,7 @@ def configure_menu(api, owner):
               ("resume","Снять отказ от автоответов"), ("forget","Стереть мои данные")]
     api.call("setMyCommands", commands=[dict(command=k,description=v) for k,v in public])
     commands = [("start","Открыть меню"), ("stop","Остановить автоответы"),
+                ("test","Попробовать бесплатный ИИ"), ("free","Выбрать и включить бесплатный ИИ"),
                 ("status","Проверить подключение и причины пропусков"),
                 ("settings","Открыть настройки"),
                 ("preview","Посмотреть пример ответа"), ("privacy","Как работают данные"),
@@ -49,7 +50,7 @@ def poll(bot, stopping, sleep=time.sleep):
         offset = bot.s["offset"] if now-bot.s["batch_time"] < 7*DAY else 0
         try:
             batch = bot.api.call("getUpdates", offset=offset, allowed_updates=UPDATES,
-                                 timeout=1 if bot.tasks else 22, limit=25)
+                                 timeout=1 if bot.tasks or bot.deferred else 22, limit=25)
         except ApiError as ex:
             if ex.code in (401, 404, 409):
                 print("Проверь токен и отсутствие второй копии бота.", ex.code, flush=True)
@@ -70,7 +71,7 @@ def poll(bot, stopping, sleep=time.sleep):
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as ex:
                 # A malformed update must not block other chats. No user payload in logs.
                 print("Пропущено обновление:", type(ex).__name__, flush=True)
-        if not stopping() and bot.tasks and len(batch) < 25:
+        if not stopping() and (bot.tasks or bot.deferred):
             try:
                 bot.drain()
             except ApiError as ex:

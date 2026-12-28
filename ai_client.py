@@ -64,3 +64,33 @@ class Yandex:
             raise AIError(f"Яндекс AI Studio · {ex.code} · {hint}.") from None
         except (HTTPException, OSError, ValueError, TypeError, KeyError, IndexError):
             raise AIError("Нет ответа от Яндекс AI Studio. Проверь сеть и модель.") from None
+
+
+class Ollama:
+    """Optional model for users running a local Ollama daemon on their own host."""
+    def __init__(self):
+        self.model = os.getenv("DIMA_OLLAMA_MODEL", "").strip()
+        self.ready = bool(re.fullmatch(r"[a-zA-Z0-9._:/-]{1,90}", self.model)
+                          and "cloud" not in self.model.lower())
+
+    def reply(self, text, history, style, length):
+        if not self.ready:
+            raise AIError("Укажи название локальной модели Ollama.")
+        messages = [{"role":"system","content":SYSTEM + TONES[style] + " " + LENGTHS[length] + "."}]
+        for question, answer in history[-3:]:
+            messages.extend([{"role":"user","content":question[:1200]},
+                             {"role":"assistant","content":answer[:900]}])
+        messages.append({"role":"user","content":text[:4096]})
+        data = {"model":self.model, "messages":messages, "stream":False,
+                "options":{"num_predict":{"short":100,"normal":200,"long":400}[length]}}
+        req = request.Request("http://127.0.0.1:11434/api/chat", json.dumps(data).encode(),
+                              headers={"Content-Type":"application/json"})
+        try:
+            with request.build_opener(request.ProxyHandler({}), NoRedirect).open(req, timeout=12) as res:
+                body = json.loads(res.read(262144))
+                value = body["message"]["content"]
+                if not body.get("done") or not isinstance(value,str) or not value.strip():
+                    raise AIError("Модель Ollama не вернула текст.")
+                return value.strip()[:1700]
+        except (HTTPException, OSError, ValueError, TypeError, KeyError, AttributeError):
+            raise AIError("Локальная модель Ollama не отвечает.") from None

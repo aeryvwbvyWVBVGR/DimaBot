@@ -111,6 +111,7 @@ class Scenario(unittest.TestCase):
         self.cb("away")
 
     def agree(self):
+        self.cb("mode:fixed")
         self.go()
         self.cb("logging")
         self.msg("до согласия",mid=1)
@@ -179,6 +180,7 @@ class Flows(Scenario):
         self.assertEqual([x["chat_id"] for x in self.api.auto()],[PEER+1])
 
     def test_menu_template(self):
+        self.cb("mode:fixed")
         self.cmd("/start")
         self.cb("template")
         self.cb("type")
@@ -197,6 +199,7 @@ class Flows(Scenario):
         self.assertFalse(self.s["away"])
 
     def test_no_spam_or_loop(self):
+        self.cb("mode:fixed")
         self.go()
         self.msg(sender_business_bot={"id":BOT})
         self.msg(is_from_offline=True)
@@ -230,14 +233,15 @@ class Flows(Scenario):
         self.msg("Перезвони")
         self.assertIn("созвониться", self.api.auto()[-1]["text"])
         self.msg("Когда?")
-        self.assertEqual(len(self.api.auto()),2)
-        self.msg("не срочно")
-        self.assertEqual(len(self.api.auto()),2)
-        self.msg("СРОЧНО!")
-        self.msg("Срочно!")
         self.assertEqual(len(self.api.auto()),3)
+        self.msg("не срочно")
+        self.assertEqual(len(self.api.auto()),4)
+        self.assertFalse(self.s["alerts"])
+        self.msg("СРОЧНО!",mid=8)
+        self.msg("Срочно!",mid=9)
+        self.assertEqual(len(self.api.auto()),6)
         self.assertIn("уведомление", self.api.auto()[-1]["text"])
-        self.assertEqual(len(self.s["alerts"]),1)
+        self.assertEqual(len(self.s["alerts"]),2)
 
     def test_no_history_without_consent(self):
         self.cb("logging")
@@ -376,16 +380,16 @@ class Flows(Scenario):
         self.assertIn("подтвердит",self.api.auto()[-1]["text"])
         self.api.t += 15
         self.msg("Сегодня")
-        self.assertEqual(len(self.api.auto()),3)
+        self.assertEqual(len(self.api.auto()),4)
 
     def test_reply_rate(self):
         self.go()
         for i in range(20):
             self.msg(cid=PEER+i)
-        self.assertEqual(len(self.api.auto()),12)
+        self.assertEqual(len(self.api.auto()),20)
         self.api.t+=61
         self.msg(cid=PEER+19)
-        self.assertEqual(len(self.api.auto()),13)
+        self.assertEqual(len(self.api.auto()),21)
 
     def test_protected_edit_retracts(self):
         self.agree()
@@ -403,7 +407,8 @@ class Flows(Scenario):
         self.cb("pause")
         self.cb("toggle")
         self.msg("Срочно!")
-        self.assertFalse(self.s["alerts"])
+        self.assertEqual(len(self.s["alerts"]),1)
+        self.assertIn("уведомление", self.api.auto()[-1]["text"])
         self.cmd("/stop")
         self.assertFalse(self.s["away"])
 
@@ -443,9 +448,9 @@ class Flows(Scenario):
         self.api.t+=15
         self.restart()
         self.msg()
-        self.assertEqual(len(self.api.auto()),1)
-        self.msg("срочно")
         self.assertEqual(len(self.api.auto()),2)
+        self.msg("срочно")
+        self.assertEqual(len(self.api.auto()),3)
 
 if __name__=="__main__":
     unittest.main()

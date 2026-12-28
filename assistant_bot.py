@@ -1,6 +1,7 @@
 """Single-threaded Telegram state machine. Only AI HTTP calls run in workers."""
 from concurrent.futures import ThreadPoolExecutor
-from ai_client import Yandex, AIError
+from ai_client import Yandex, AIError, Ollama
+from local_ai import compose
 import re
 import time
 from datetime import datetime
@@ -9,6 +10,15 @@ from telegram_api import ApiError, MAX_FILE
 from vault import DAY
 from wording import KINDS, PRIVACY, INVITE
 from menu import Menu
+
+_URGENT = re.compile(r"\b(?:срочно+|срочн(?:ая|ый|ое|ые)|срочняк)\b", re.I)
+
+
+def is_urgent(text):
+    text = text.casefold().replace("ё","е").replace("\u200b","")
+    return any(not re.search(r"\bне(?:\s+(?:очень|так|слишком|особо|прямо?))?\s*$", text[:m.start()])
+               for m in _URGENT.finditer(text))
+
 
 def eligible(m):
     if any(m.get(k) for k in ("has_protected_content", "is_ephemeral", "ephemeral_message_id",
@@ -30,6 +40,8 @@ def label(obj):
 
 
 class Bot(Menu):
+    urgent_text = staticmethod(is_urgent)
+
     def __init__(self, api, vault, clock=time.time, ai=None, secretary=True):
         self.api = api
         self.v = vault
@@ -39,6 +51,10 @@ class Bot(Menu):
         self.secretary = secretary
         self.ai = ai if ai is not None else Yandex()
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="generation")
+        self.ollama = Ollama()
+        self.deferred = []
+        self.sandbox = []
+        self.demo_until = 0
         self.tasks = {}
         self.memory = {}
         self.cooldown = 0
@@ -128,6 +144,7 @@ class Bot(Menu):
         self.v.forget(cid)
 
     def reset_context(self, cid=None):
+        self.deferred = [job for job in self.deferred if cid is not None and job["cid"] != cid]
         keys = set(self.tasks) | set(self.memory) if cid is None else {cid}
         for key in keys:
             self.memory.pop(key, None)
@@ -138,6 +155,8 @@ class Bot(Menu):
     def cleanup(self):
         now = self.now()
         self.v.prune(now)
+        if self.demo_until <= now:
+            self.sandbox.clear()
         if not self.s["away"]:
             self.reset_context()
         for cid in set(self.memory) | set(self.tasks):
@@ -165,7 +184,7 @@ class Bot(Menu):
         now = datetime.fromtimestamp(self.now(), self.zone).strftime("%H:%M")
         return start <= now < end if start < end else now >= start or now < end
 
-    def blocked(self, cid, p, date):
+    def blocked(self, cid, p, date, urgent=False):
         s, now = self.s, self.now()
         if not self.route_matches(cid):
             return "📍 Этот канал выключен. Открой «Где отвечать»."
@@ -181,10 +200,8 @@ class Bot(Menu):
             return "🕓 Старое сообщение. Жду новое."
         if not self.scheduled():
             return "🗓 Сейчас вне расписания."
-        if p["snooze"] > now:
+        if p["snooze"] > now and not urgent:
             return "✋ Ты ответил сам. Пауза до " + self.stamp(p["snooze"])
-        if len(s["rates"]) >= 12:
-            return "⏳ Лимит 12 отправок за минуту. Подожди минуту."
         return ""
 
     def deleted(self, cid, ids, mark=True):
@@ -245,6 +262,8 @@ class Bot(Menu):
             return
         cid = "d" + str(uid)
         cmd = (m.get("text") or "").strip().split(" ", 1)[0].split("@")[0].lower()
+        if not edit and cmd.startswith("/") and (m.get("forward_origin") or m.get("external_reply")):
+            return
         if not edit and cmd in ("/forget", "/privacy", "/start", "/help"):
             if cmd == "/forget":
                 self.forget(cid)
@@ -256,7 +275,7 @@ class Bot(Menu):
                     body = "👋 Привет! Отправь вопрос обычным сообщением. Автоответ зависит от настроек Димы.\n\n" + body
             self.api.call("sendMessage", chat_id=uid, text=body)
             return
-        if not self.route_matches(cid) and cid not in self.s["chats"]:
+        if not self.route_matches(cid) and cid not in self.s["chats"] and cmd not in {"/quiet","/noai","/stop"}:
             if not edit:
                 self.outcome("📍 Написали прямо боту. Включи «Где отвечать» → «Чат с ботом» или «Оба».")
             return
@@ -304,7 +323,7 @@ class Bot(Menu):
         if not outgoing and not edit and cmd in {"/quiet", "/noai", "/stop"}:
             self.reset_context(cid)
             p = s["chats"].get(cid)
-            if p is None and cmd != "/noai":
+            if p is None:
                 p = self.chat(cid)
             if p:
                 p.update(ai_ok=0, ai_asked=0, ai_declined=True)
@@ -343,7 +362,7 @@ class Bot(Menu):
             self.say(cid, "Отказ снят. Ответы зависят от настроек Димы.", False)
             return
         if cmd in {"/agree", "/privacy"}:
-            if not fresh or p["mute"] or len(s["rates"]) >= 12:
+            if not fresh or p["mute"]:
                 return
             if cmd == "/agree" and s["history"] and p["asked"] and 0 <= now-p["asked"] < DAY:
                 p["consent"], p["asked"] = now, 0
@@ -354,12 +373,27 @@ class Bot(Menu):
         if not cmd:
             self.record(cid, m, "Собеседник")
         s["received"] += 1
-        reason = self.blocked(cid, p, m["date"])
+        urgent = (not cmd and not m.get("forward_origin") and not m.get("external_reply")
+                  and is_urgent(raw or m.get("caption", "")))
+        reason = self.blocked(cid, p, m["date"], urgent)
         if reason:
             self.outcome(reason, p)
             return
-        ai = s["mode"] == "ai"
-        if cmd == "/ai" and ai:
+        # Escalation is independent of the last template, AI jobs and cooldowns.
+        if urgent:
+            self.urgent(cid, p, m["date"])
+            return
+        mode = s["mode"]
+        if cmd == "/ai" and is_urgent(tail):
+            self.urgent(cid,p,m["date"])
+            return
+        if cmd == "/ai" and mode in {"local","script","ollama"}:
+            p.update(ai_declined=False)
+            raw = tail.strip()
+            if not raw:
+                self.say(cid, "🧠 Можно писать обычным текстом. Отключить ИИ — /noai.", False)
+                return
+        elif cmd == "/ai" and mode == "ai":
             if not p.get("ai_ok") and (not p.get("ai_asked") or now-p["ai_asked"] >= DAY):
                 if self.say(cid, INVITE, False):
                     p["ai_asked"] = now
@@ -372,151 +406,234 @@ class Bot(Menu):
         elif cmd:
             self.outcome("🔹 Команда пропущена. Жду обычное сообщение.", p)
             return
-        if ai and p.get("ai_ok") and raw:
-            if m.get("forward_origin") or m.get("external_reply"):
-                self.outcome("🛡 Пересылка не отправлена в ИИ.", p)
-                return
-            self.generate(cid, p, m["date"], raw)
-            return
         recent = p["sent"] >= s["away"] and now-p["sent"] < s["pause"]
-        if s["mode"] == "script":
-            answer = self.script(cid, p, raw.lower(), recent)
-            if answer is not None:
-                self.deliver(cid, p, answer)
+        if mode == "fixed":
+            if recent:
+                self.outcome("⏳ Повтор возможен с " + self.stamp(p["sent"]+s["pause"]), p)
                 return
-        if recent:
-            self.outcome("⏳ Повтор возможен с " + self.stamp(p["sent"]+s["pause"]), p)
+            self.deliver(cid, p, s["text"])
             return
-        invite = ai and not p.get("ai_ok") and not p.get("ai_declined")
-        answer = s["text"] + ("\n\n" + INVITE if invite else "")
-        if self.deliver(cid, p, answer) and invite:
-            p["ai_asked"] = now
+        if p.get("ai_declined"):
+            self.deliver(cid, p, s["text"])
+            return
+        if mode == "script" and not cmd and not self.waiting(cid) and (not p.get("greeted") or p["greeted"] < s["away"]
+                                           or (s["pause"] and now-p["greeted"] >= s["pause"])):
+            self.deliver(cid,p,s["text"]+"\n\nЕсли важно, напиши «срочно».",marker="greeted")
+            return
+        if not raw or m.get("forward_origin") or m.get("external_reply"):
+            self.deliver(cid, p, "Могу ответить на текст. Напиши свой вопрос сообщением.")
+            return
+        if mode == "ai" and not p.get("ai_ok"):
+            if not p.get("ai_asked") or now-p["ai_asked"] >= DAY:
+                self.deliver(cid,p,s["text"]+"\n\n"+INVITE,marker="ai_asked")
+            else:
+                # No cloud access or saved conversational memory before consent.
+                self.local_answer(cid, p, raw, remember=False)
+            return
+        self.turn(cid, p, m["date"], raw)
 
-    def script(self, cid, p, text, recent):
-        now, s = self.now(), self.s
-        urgent = bool(re.search(r"\b(срочно|срочная|срочный|срочное|срочняк)\b", text))
-        if urgent and not re.search(r"\bне\s+сроч", text) and now-p["urgent"] >= 3600:
-            p["urgent"] = now
-            self.v.save()
-            notified = False
-            if len(s["alerts"]) < 6:
-                s["alerts"].append(now)
-                try:
-                    self.api.call("sendMessage", chat_id=self.owner,
-                                  text=f"🔔 {p['name']} • отметка «срочно». Загляни в личный чат.",
-                                  protect_content=True, reply_markup={"inline_keyboard": [[
-                                      {"text": "Открыть в меню", "callback_data": "p:"+cid}]]})
-                    notified = True
-                except ApiError:
-                    pass
-            ans = ("Отправил Диме уведомление. " if notified else "") + "Если дело не терпит, лучше позвони ему напрямую."
-            if not recent:
-                ans = s["text"] + "\n\n" + ans
-            p["intent"] = "important"
-        elif not recent:
-            p["intent"] = "first"
-            ans = s["text"]
-            if s["dialogue"]:
-                ans += "\n\nЕсли важно, напиши «срочно»."
-        elif (p["intent"] == "first" and now-p["sent"] >= 10
-              and re.search(r"\b(когда|позвони|перезвони|набери|во сколько)\b", text)):
-            p["intent"] = "follow"
-            ans = ("В какое время удобно созвониться? Оставь время в этом чате для Димы."
-                   if re.search(r"позвони|перезвони|набери", text)
-                   else "Пока не знаю, когда Дима освободится. Напиши, пожалуйста, к какому времени нужен ответ.")
-        elif (p["intent"] == "follow" and now-p["sent"] >= 5
-              and re.search(r"\b(сегодня|завтра|вечером|утром|после обеда|через час|(?:[01]?\d|2[0-3])(?:[:.]\d\d)?)\b", text)):
-            p["intent"] = "done"
-            ans = "Спасибо, время есть в чате. Дима сам подтвердит, когда сможет."
+    def waiting(self, cid):
+        return next((j for j in self.deferred if j["cid"]==cid
+                     and j["kind"]=="message" and not j["urgent"]), None)
+
+    def turn(self, cid, p, date, question):
+        waiting = self.waiting(cid) or self.tasks.get(cid)
+        if waiting:
+            waiting["next"].append((date, question))
+        elif self.s["mode"] in {"ai","ollama"}:
+            self.generate(cid,p,date,question)
         else:
-            return
-        return ans
+            self.local_answer(cid,p,question)
+
+    def advance(self, cid, p, pending):
+        """Keep per-chat order even when delivery of a previous reply was deferred."""
+        for n,(date,question) in enumerate(pending):
+            waiting = self.waiting(cid) or self.tasks.get(cid)
+            if waiting:
+                waiting["next"].extend(pending[n:])
+                break
+            if not self.blocked(cid,p,date) and not p.get("ai_declined"):
+                try:
+                    self.turn(cid,p,date,question)
+                except ApiError:
+                    # A failed send is already recorded and must not discard later turns.
+                    continue
+
+    def notify(self, cid, p):
+        self.api.call("sendMessage", chat_id=self.owner,
+                      text=f"🚨 Срочное сообщение\n\n{p['name']} · " +
+                           ("личка бота" if cid.startswith("d") else "твой профиль") +
+                           "\n" + self.stamp(self.now()),
+                      protect_content=True, reply_markup={"inline_keyboard":[[
+                          {"text":"💬 Карточка чата", "callback_data":"p:"+cid}]]})
+        p["urgent"] = self.now()
+        self.s["alerts"].append(p["urgent"])
+
+    def urgent(self, cid, p, date):
+        self.v.save()
+        try:
+            self.notify(cid,p)
+        except ApiError as ex:
+            if self.retry_later(ex, cid, "alert", date):
+                answer = "Telegram просит подождать. Повторю попытку уведомить Диму."
+            else:
+                answer = "Не смог подтвердить доставку уведомления Диме. Лучше позвони ему напрямую."
+                self.s["error"] = f"🚨 Уведомление владельцу · Telegram {ex.code} · {self.stamp(self.now())}"
+        else:
+            answer = "🔔 Отправил Диме уведомление. Если дело не терпит, лучше позвони ему напрямую."
+        self.deliver(cid,p,answer,urgent=True)
+
+    def remember(self, cid, question, answer):
+        old = self.memory.get(cid, (0, []))[1]
+        self.memory[cid] = self.now(), (old + [(question[:4096],answer)])[-3:]
+
+    def local_answer(self, cid, p, question, reason="", remember=True):
+        s = self.s
+        history = self.memory.get(cid,(0,[]))[1] if remember else []
+        try:
+            answer = compose(question,history,s["style"],s["length"])
+            if not answer.strip():
+                raise ValueError()
+        except Exception:
+            s["ai_status"] = "⚠️ Ошибка простого ИИ. Использован запасной текст."
+            return self.deliver(cid,p,s["text"])
+        if reason:
+            s["ai_status"] = "⚠️ " + reason + " Ответил простой ИИ."
+            answer = "Облачный ИИ недоступен. " + answer if s["mode"]=="ai" else answer
+        else:
+            s["ai_status"] = "✅ Простой ИИ · " + self.stamp(self.now())
+        self.deliver(cid,p,answer,generated=True,question=question if remember else None)
 
     def generate(self, cid, p, date, question):
         s = self.s
-        if cid in self.tasks:
-            job = self.tasks[cid]
-            job["next"] = (job.get("next", "") + "\n" + question).strip()[-4096:]
-            job["newest"] = date
-            return
-        if not self.ai.ready:
-            return self.fallback(cid, p, "Нужны YANDEX_API_KEY и YANDEX_FOLDER_ID.")
-        if s["used"] >= s["daily"]:
-            return self.fallback(cid, p, "Достигнут дневной лимит ИИ.")
+        cloud = s["mode"] == "ai"
+        provider = self.ai if cloud else self.ollama
+        if not provider.ready:
+            return self.local_answer(cid,p,question,"Проверь настройки модели.")
+        if cloud and s["used"] >= s["daily"]:
+            return self.local_answer(cid,p,question,"Достигнут дневной лимит Яндекса.")
         if len(self.tasks) >= 3 or self.now() < self.cooldown:
-            return self.fallback(cid, p, "Сервис ИИ занят. Попробуй позже.")
-        s["used"] += 1
+            return self.local_answer(cid,p,question,"Модель временно занята.")
+        if cloud:
+            s["used"] += 1
         self.outcome("🧠 ИИ готовит ответ.", p)
         self.v.save()
-        history = self.memory.get(cid, (0, []))[1]
-        future = self.pool.submit(self.ai.reply, question, history, s["style"], s["length"])
-        self.tasks[cid] = dict(future=future, date=date, question=question)
-
-    def fallback(self, cid, p, reason):
-        self.s["ai_status"] = "⚠️ " + reason
-        if not p.get("fallback") or self.now()-p["fallback"] >= 60:
-            if self.deliver(cid, p, "ИИ сейчас недоступен.\n\n" + self.s["text"]):
-                p["fallback"] = self.now()
-                self.outcome("⚠️ Отправил запасной текст. " + reason, p)
-        else:
-            self.outcome("⚠️ " + reason + " Запасной текст уже отправлен.", p)
+        history = self.memory.get(cid,(0,[]))[1]
+        future = self.pool.submit(provider.reply,question,history,s["style"],s["length"])
+        self.tasks[cid] = dict(future=future, date=date, question=question, next=[], started=self.now())
 
     def drain(self):
-        """Only the polling thread may commit results or send them to Telegram."""
+        """Apply generation results and Telegram retries only on the polling thread."""
         self.cleanup()
+        self.retry_due()
         for cid, job in list(self.tasks.items()):
-            if not job["future"].done():
+            if not job["future"].done() and self.now()-job["started"] < 16:
                 continue
             self.tasks.pop(cid)
             s = self.s
             p = s["chats"].get(cid)
-            if not p or not p.get("ai_ok") or s["mode"] != "ai":
+            if (not p or p.get("ai_declined") or s["mode"] not in {"ai","ollama"}
+                    or (s["mode"]=="ai" and not p.get("ai_ok"))):
                 continue
-            reason = self.blocked(cid, p, job["date"])
+            reason = self.blocked(cid,p,job["date"])
             if reason:
-                self.outcome(reason, p)
+                self.outcome(reason,p)
                 continue
             try:
-                ans = job["future"].result()
-            except AIError as ex:
-                self.cooldown = self.now() + 30
-                self.fallback(cid, p, str(ex))
-            except Exception:
-                self.cooldown = self.now() + 30
-                self.fallback(cid, p, "Сбой ИИ. Проверь подключение.")
-            else:
-                s["ai_status"] = "✅ ИИ ответил · " + self.stamp(self.now())
-                if self.deliver(cid, p, ans, generated=True):
-                    old = self.memory.get(cid, (0, []))[1]
-                    self.memory[cid] = self.now(), (old + [(job["question"], ans)])[-3:]
-                    if job.get("next") and len(s["rates"]) < 12:
-                        self.generate(cid, p, job["newest"], job["next"])
+                self.finish_generation(cid,p,job)
+            except ApiError:
+                # A timeout may already have delivered. Do not retry it.
+                pass
             finally:
+                self.advance(cid,p,job["next"])
                 self.v.save()
 
-    def deliver(self, cid, p, ans, generated=False):
-        s, now = self.s, self.now()
-        ask = (s["history"] and not p["consent"] and (not p["asked"] or now-p["asked"] >= DAY))
-        if ask:
-            ans += (f"\n\nСогласен на историю у Димы на срок до {s['days']} дн.? "
-                    "Текст, правки, отметки удаления, фото, голосовые и кружки. "
-                    "Если да, отправь /agree. Без согласия история выключена. "
-                    "/forget — удалить данные, /privacy — условия.")
-        if not self.say(cid, ans, True, generated):
+    def finish_generation(self, cid, p, job):
+        s = self.s
+        try:
+            ans = job["future"].result(timeout=0)
+            if not isinstance(ans,str) or not ans.strip():
+                raise AIError("Пустой ответ модели.")
+        except Exception as ex:
+            job["future"].cancel()
+            self.cooldown = self.now()+30
+            reason = str(ex) if isinstance(ex,AIError) else "Сбой или тайм-аут модели."
+            self.local_answer(cid,p,job["question"],reason)
+        else:
+            s["ai_status"] = "✅ ИИ ответил · " + self.stamp(self.now())
+            self.deliver(cid,p,ans,generated=True,date=job["date"],question=job["question"])
+
+    def retry_later(self, ex, cid, kind, date, attempt=0, **payload):
+        """Only retry an explicit rejection. A lost response might mean delivery."""
+        if ex.code != 429 or attempt >= 2:
             return False
-        p["sent"] = now
+        due = self.now() + max(1,ex.retry_after or 2**attempt)
+        if due-date > 180:
+            return False
+        self.deferred.append(dict(cid=cid, kind=kind, date=date, attempt=attempt+1, due=due, next=[], **payload))
+        self.outcome("⏳ Telegram попросил паузу. Ответ в очереди.",self.s["chats"].get(cid))
+        return True
+
+    def retry_due(self):
+        for job in list(self.deferred):
+            if job["due"] > self.now():
+                continue
+            self.deferred.remove(job)
+            cid = job["cid"]
+            p = self.s["chats"].get(cid)
+            if not p:
+                continue
+            urgent = job["kind"]=="alert" or job.get("urgent",False)
+            reason = self.blocked(cid,p,job["date"],urgent)
+            if reason:
+                self.outcome(reason,p)
+                continue
+            try:
+                if job["kind"]=="alert":
+                    self.notify(cid,p)
+                    self.outcome("✅ Срочное уведомление отправлено.",p)
+                else:
+                    self.deliver(cid,p,job["text"],job["generated"],urgent,
+                                 job["date"],job["attempt"],job.get("question"),job.get("marker"))
+            except ApiError as ex:
+                if job["kind"]!="alert" or not self.retry_later(ex,cid,"alert",job["date"],job["attempt"]):
+                    self.outcome(f"⚠️ Повторная отправка · Telegram {ex.code}",p)
+            finally:
+                self.advance(cid,p,job["next"])
+                self.v.save()
+
+    def deliver(self, cid, p, ans, generated=False, urgent=False, date=None, attempt=0,
+                question=None, marker=None):
+        s, now = self.s, self.now()
+        ask = (not urgent and s["history"] and not p["consent"] and (not p["asked"] or now-p["asked"]>=DAY))
+        body = ans
+        if ask:
+            body += (f"\n\nСогласен на историю у Димы на срок до {s['days']} дн.? "
+                     "Текст, правки, отметки удаления, фото, голосовые и кружки. "
+                     "Если да, отправь /agree. Без согласия история выключена. "
+                     "/forget — удалить данные, /privacy — условия.")
+        try:
+            self.say(cid,body,True,generated)
+        except ApiError as ex:
+            if self.retry_later(ex,cid,"message",date or now,attempt,
+                                text=ans,generated=generated,urgent=urgent,question=question,marker=marker):
+                return False
+            raise
+        if question is not None:
+            self.remember(cid,question,ans)
+        if marker:
+            p[marker] = now
+        if not urgent:
+            p["sent"] = now
         if ask:
             p["asked"] = now
         s["delivered"] += 1
-        self.outcome("✅ Ответ отправлен" + (" · ИИ" if generated else " · заготовка"), p)
+        what = "срочно" if urgent else ("ИИ" if generated else "заготовка")
+        self.outcome("✅ Ответ отправлен · "+what,p)
         return True
 
     def say(self, cid, text, keep, generated=False):
         s = self.s
-        if len(s["rates"]) >= 12:
-            self.outcome("⏳ Лимит 12 отправок за минуту.", s["chats"].get(cid))
-            return False
-        s["rates"].append(self.now())
         params = {} if cid.startswith("d") else {"business_connection_id": s["conn"]}
         self.v.save()  # Checkpoint the update ID before the non-idempotent send.
         prefix = "🧠 ИИ-помощник Димы" if generated else "🤖 Автоответ Димы"

@@ -4,6 +4,7 @@ from html import escape
 from secrets import token_hex
 
 from ai_client import AIError
+from local_ai import compose
 from telegram_api import ApiError
 from wording import (BREAKS, CATEGORIES, INTERVALS, KINDS, LENGTHS, MODES, PRESETS,
                      INVITE, PRIVACY, ROUTES, STYLES, TEMPLATES, TIMERS)
@@ -58,13 +59,17 @@ class Menu:
             return self.show("home", note="⏸ Ответы выключены. История управляется отдельно.")
         pages = {"/forget":"purge", "/privacy":"privacy", "/preview":"preview",
                  "/menu":"home", "/start":"home", "/cancel":"home", "/status":"refresh",
-                 "/settings":"settings", "/help":"link"}
+                 "/settings":"settings", "/help":"link", "/test":"demo", "/free":"free"}
         if cmd in pages:
             return self.show(pages[cmd])
         form = self.s["form"]
         if not form or form["until"] <= self.now():
             return self.show("home")
         step = form["step"]
+        if step == "demo":
+            if not text:
+                return self.show("demo",note="Для теста напиши текстовое сообщение.")
+            return self.try_local(text)
         if step == "type":
             if not 1 <= len(text) <= 900 or text.startswith("/"):
                 return self.show("type", note="⚠️ Нужен обычный текст от 1 до 900 знаков.")
@@ -89,6 +94,18 @@ class Menu:
             self.s["schedule"] = value
             return self.show("schedule", note="✅ Часы сохранены.")
         return self.show("home")
+
+    def try_local(self, text):
+        s = self.s
+        if self.urgent_text(text):
+            answer = "🔔 В обычном диалоге я бы уведомил Диму. В тесте уведомление не отправляется."
+        else:
+            answer = compose(text,self.sandbox,s["style"],s["length"])
+            self.sandbox = (self.sandbox + [(text,answer)])[-3:]
+        self.demo_until = self.now()+600
+        s["form"] = dict(step="demo",until=self.demo_until)
+        return self.render(None, "🧪 Тест ИИ\n"+answer+"\n\nМожно продолжать разговор.",
+                           [[b("🔄 Начать заново","demo"), b("🏠 Завершить","home")]])
 
     def callback(self, q):
         m, cmd = q.get("message", {}), q.get("data", "")
@@ -126,9 +143,9 @@ class Menu:
     def draft(self, value):
         self.s["form"] = dict(step="review", value=value, until=self.now()+600, nonce=token_hex(4))
 
-    def audience_count(self):
+    def audience_count(self, direct_only=False):
         return sum(1 for cid,p in self.s["chats"].items() if self.route_matches(cid)
-                   and p["allow"] and not p["mute"] and not p.get("optout"))
+                   and (not direct_only or cid.startswith("d")) and p["allow"] and not p["mute"] and not p.get("optout"))
 
     def connection_label(self):
         if self.s["reply"] and self.s["conn"]:
@@ -154,19 +171,28 @@ class Menu:
             return self.show("link", mid, "🔒 Сначала дай боту право отвечать или выбери чат с ботом.")
         if s["scope"] == "selected" and not self.audience_count():
             return self.show("audience", mid, "👥 Выбери хотя бы один чат или нажми «Всем».")
-        if s["mode"] == "ai" and not self.ai.ready:
-            return self.show("ai", mid, "🔑 Нужен ключ ИИ. Пока можно выбрать заготовку.")
         if not s["away"]:
             s["away"] = now
             s["until"] = now+s["timer"] if s["timer"] else 0
             for p in s["chats"].values():
-                p.update(sent=0, intent="")
+                p.update(sent=0, intent="", greeted=0)
         return self.show("home", mid, "✅ Жду новые сообщения.")
+
+    def switch(self, arg):
+        s = self.s
+        if arg != s["mode"]:
+            self.reset_context()
+            self.cooldown = 0
+            s["ai_status"] = ""
+            for p in s["chats"].values():
+                p.update(sent=0,intent="",greeted=0,ai_ok=0,ai_asked=0)
+        s.update(mode=arg,dialogue=arg=="script")
 
     def show(self, cmd, mid=None, note=""):
         s, now = self.s, self.now()
         bits = cmd.split(":")
         page, arg = bits[0], bits[1] if len(bits)>1 else ""
+        self.sandbox.clear()
         if page not in ("review", "save"):
             s["form"] = None
         if page == "closemedia":
@@ -195,20 +221,19 @@ class Menu:
             page = "audience"
         if page == "toggle":  # Keyboards from the previous release
             page, arg = "mode", "fixed" if s["dialogue"] else "script"
+        if page == "free":
+            self.switch("local")
+            return self.start_answers(mid)
         if page == "mode" and arg in MODES:
             if arg == "ai" and not self.ai.ready:
-                return self.show("ai", mid, "🔑 Сначала укажи ключ и каталог. Режим не изменён.")
-            if arg != s["mode"]:
-                self.reset_context()
-                for p in s["chats"].values():
-                    p.update(sent=0, intent="")
-                    if s["mode"] == "ai":
-                        p.update(ai_ok=0, ai_asked=0)
-            s.update(mode=arg, dialogue=arg=="script")
-            note, page = "✅ Выбрано · " + MODES[arg], "modes"
+                return self.show("cloud",mid,"🔑 Сначала укажи ключ и каталог. Режим не изменён.")
+            if arg=="ollama" and not self.ollama.ready:
+                return self.show("ai",mid,"Модель Ollama не установлена.")
+            self.switch(arg)
+            note, page = "✅ Выбрано · " + MODES[arg], "home"
         choices = {"interval":("pause", INTERVALS, "limits"), "manual":("manual", BREAKS, "manuals"),
                    "timer":("timer", TIMERS, "schedule"), "tone":("style", STYLES, "ai"),
-                   "size":("length", LENGTHS, "ai"), "budget":("daily", {10,25,50,100,200}, "ai")}
+                   "size":("length", LENGTHS, "ai"), "budget":("daily", {10,25,50,100,200}, "cloud")}
         if page in choices:
             key, values, page = choices[page]
             v = int(arg) if arg.isdecimal() else arg
@@ -222,6 +247,15 @@ class Menu:
                 note = "✅ Сохранено."
         if page == "pause":
             page = "limits"
+        if page == "continuous":
+            return self.render(mid,"🟢 Без пауз и расписания?\nВыключу таймер, расписание, паузы после твоего ответа и интервал повторов. "
+                               "Бот сможет отвечать, даже когда ты сам пишешь. Список получателей останется прежним.",
+                               [[b("Да, снять паузы","continuous_ok")]]+nav("settings"))
+        if page == "continuous_ok":
+            s.update(manual=0,pause=0,timer=0,until=0,schedule="")
+            for peer in s["chats"].values():
+                peer.update(snooze=0)
+            return self.show("home",mid,"✅ Паузы сняты. Настройки получателей сохранены.")
         if page == "always":
             s["schedule"] = ""
             page = "schedule"
@@ -237,9 +271,9 @@ class Menu:
             if (form and form["step"] == "review" and form["until"] > now
                     and arg == form["nonce"]):
                 s["text"] = form["value"]
-                note = "✅ Текст сохранён." + (" В режиме ИИ это запасной ответ." if s["mode"]=="ai" else "")
+                note = "✅ Текст сохранён." + (" Сейчас отвечает ИИ. Чтобы отправлять только этот текст, выбери «Только заготовка»." if s["mode"] in ("local","ai","ollama") else "")
                 for p in s["chats"].values():
-                    p.update(sent=0, intent="")
+                    p.update(sent=0, intent="", greeted=0)
             else:
                 note = "⌛ Черновик устарел. Выбери ответ ещё раз."
             s["form"] = None
@@ -263,7 +297,7 @@ class Menu:
                     self.cooldown = 0
                 except AIError as ex:
                     note = s["ai_status"] = "⚠️ " + str(ex)
-            page = "ai"
+            page = "cloud"
         if page == "new":
             if valid_id(arg.removeprefix("d"), self.owner, self.me) and self.chat(arg):
                 return self.show("p:"+arg, mid, "Нажми «Выбрать», чтобы добавить этот чат.")
@@ -273,6 +307,20 @@ class Menu:
         text, rows = self.screen(page, arg)
         self.render(mid, text, rows, note)
 
+    def answer_status(self):
+        s = self.s
+        if not s["away"]:
+            return "⏸ Автоответы выключены"
+        if not self.scheduled():
+            return "🕓 Жду начала расписания"
+        if s["scope"]=="selected" and not self.audience_count():
+            return "🟡 Выбери хотя бы один чат"
+        if s["route"]!="direct" and not (s["conn"] and s["reply"]):
+            if s["route"]=="both" and (s["scope"]=="all" or self.audience_count(True)):
+                return "🟡 Отвечаю только в чате с ботом"
+            return "🟡 Жду доступа к профилю"
+        return "🟢 Автоответы включены" + (" до "+self.stamp(s["until"]) if s["until"] else "")
+
     def screen(self, page, arg):
         s, now = self.s, self.now()
         count = self.audience_count()
@@ -280,38 +328,38 @@ class Menu:
         route, mode = ROUTES[s["route"]], MODES[s["mode"]]
         run = b("⏸ Выключить", "back") if s["away"] else b("▶️ Включить", "away")
         schedule = s["schedule"].replace("-", "–") or "Круглосуточно"
-        left = ("до " + self.stamp(s["until"])) if s["until"] else "без таймера"
+        status = self.answer_status()
         if page == "home":
-            status = "⏸ Выключен"
-            if s["away"]:
-                status = "🟢 Включён · " + left
-                if not self.scheduled():
-                    status = "🕓 Жду начала расписания"
-                elif s["scope"] == "selected" and not count:
-                    status = "🟡 Нет выбранных чатов"
-                elif s["route"] == "profile" and not s["reply"]:
-                    status = "🟡 Жду доступ к профилю"
-            info = "🤖 Личные сообщения боту" if s["route"] == "direct" else self.connection_label()
-            sample = s["text"][:150] + ("…" if len(s["text"]) > 150 else "")
-            block = ("🧠 " + STYLES[s["style"]] + f" · запросов сегодня {s['used']}/{s['daily']}"
-                     if s["mode"] == "ai" else "✉️ Текст ответа\n" + sample)
-            if s["mode"] != "ai":
-                block += "\n\n🔁 Повтор · " + INTERVALS[s["pause"]]
-            return (f"⚡️ DimaBot  ·  Автоответчик\n{status}\n{info}\n\n"
-                    f"{mode}\n📍 {route}\n👥 {scope}\n🗓 {schedule} · Уфа\n\n{block}",
-                    [[run], [b("🎛 Режим", "modes"), b("👥 Кому отвечать", "audience")],
-                     [b("⚡ Короткие ответы", "template")], [b("✍️ Свой текст", "type"), b("🧠 ИИ", "ai")],
-                     [b("⚙️ Настройки","settings"), b("🩺 Проверка","refresh")],
-                     [b("💬 Мои чаты","chats:0"), b("📚 История","history:0")]])
+            info = "" if s["route"]=="direct" or s["reply"] else "\n"+self.connection_label()
+            if s["mode"]=="local":
+                summary = "Без ключа · без дневного лимита"
+            elif s["mode"]=="ollama":
+                summary = "Локальная модель на сервере"
+            elif s["mode"]=="ai":
+                summary = f"Запросы Яндекса · {s['used']}/{s['daily']}"
+            else:
+                summary = "✉️ "+s["text"][:110]+("…" if len(s["text"])>110 else "")
+                if s["mode"]=="fixed":
+                    summary += "\n🔁 Повтор · "+INTERVALS[s["pause"]]
+            rows = [[run]]
+            if s["mode"]!="local":
+                rows.append([b("🧠 Включить бесплатный ИИ","free")])
+            rows += [[b("💬 Режим","modes"),b("👥 Кому отвечать","audience")],
+                     [b("✍️ Свой текст","type"),b("⚡ Заготовки","template")],
+                     [b("🧪 Тест ИИ","demo"),b("🩺 Проверка","refresh")],
+                     [b("⚙️ Настройки","settings"),b("💬 Мои чаты","chats:0")]]
+            return (f"⚡ DimaBot 3.0\n{status}{info}\n\n{mode}\n{summary}\n\n"
+                    f"👥 {scope}\n📍 {route}\n🕓 {schedule} · Уфа",rows)
         if page == "status":
             last = (self.stamp(s["at"])+" · "+s["outcome"]) if s["at"] else "Пока нет входящих событий."
             info = ("Попроси друга написать обычное сообщение прямо боту." if s["route"]=="direct" else
                     "Попроси друга написать в разрешённую личку профиля. При первом входящем сообщении "
                     "бот сможет найти подключение, даже если его пропустил.")
-            return (f"🩺 Диагностика\n{self.connection_label()}\n📍 {route} · {scope}\n"
-                    f"🎛 {mode} · {'включён' if s['away'] else 'выключен'}\n🗓 {schedule} · Уфа\n\n"
+            return (f"🩺 Диагностика\n{self.connection_label() if s['route']!='direct' else '🤖 Прямой чат доступен'}\n📍 {route} · {scope}\n"
+                    f"{status}\n{mode}\n🗓 {schedule} · Уфа\n\n"
                     f"📥 Входящих · {s['received']}   📤 Ответов · {s['delivered']}\n\n"
-                    f"Последнее событие\n{last}\n\n" + (f"Последняя ошибка\n{s['error']}\n\n" if s["error"] else "")
+                    f"⏳ В очереди · {sum(1+len(j['next']) for j in [*self.deferred,*self.tasks.values()])}\n"
+                    f"🚨 Уведомления за час · {len(s['alerts'])}\n{s['ai_status']}\n\nПоследнее событие\n{last}\n\n" + (f"Последняя ошибка\n{s['error']}\n\n" if s["error"] else "")
                     + info + " Для конкретного диалога открой «Мои чаты».",
                     [[b("🔄 Обновить","refresh"),b("🔌 Подключение","link")],
                      [b("📍 Где отвечать","routes"),b("💬 Мои чаты","chats:0")],[run]]+nav())
@@ -357,7 +405,7 @@ class Menu:
             return (f"⚡ Короткие ответы\n{mode}\n\n💬 Текущий текст\n{s['text']}\n\n"
                     f"Выбери один из {len(TEMPLATES)} вариантов или напиши свой. До сохранения текст не поменяется.",
                     grid([b(name,f"cat:{i}") for i,name in enumerate(CATEGORIES)])+
-                    [[b("✍️ Свой текст","type"),b("👁 Пример","preview")],[b("🎛 Режим ответа","modes")]]+nav())
+                    [[b("✍️ Свой текст","type"),b("👁 Пример","preview")],[b("💬 Только заготовка","mode:fixed")],[b("🎛 Режим ответа","modes")]]+nav())
         if page == "cat" and arg.isdecimal() and int(arg)<len(CATEGORIES):
             items = [(i, name, value) for i,(category,name,value) in enumerate(PRESETS) if category==int(arg)]
             return (CATEGORIES[int(arg)] + "\n" + "\n\n".join(name+"\n"+value for i,name,value in items),
@@ -365,7 +413,7 @@ class Menu:
         if page == "review" and s["form"] and s["form"]["step"]=="review":
             form = s["form"]
             return ("👁 Проверка  ·  2 из 2\n🤖 Автоответ Димы\n\n"+form["value"]+
-                    ("\n\nВ режиме ИИ это первое сообщение и запасной текст." if s["mode"]=="ai" else ""),
+                    ("\n\nМожно включить заготовку после сохранения." if s["mode"] not in ("fixed","script") else ""),
                     [[b("✅ Сохранить","save:"+form["nonce"]),b("✍️ Изменить","type")]]+nav("template"))
         if page == "preview":
             extra = ""
@@ -375,25 +423,42 @@ class Menu:
                 extra = "\n\n" + INVITE
             if s["history"]:
                 extra += "\n\nℹ️ Без согласия на историю добавится приглашение /agree."
-            return ("👁 Первый ответ\n🤖 Автоответ Димы\n\n"+s["text"]+extra,nav("template"))
+            return ("👁 Пример заготовки\n🤖 Автоответ Димы\n\n"+s["text"]+extra,nav("template"))
         if page == "modes":
-            return ("🎛 Режим ответа\nСейчас · "+mode+"\n\n"
-                    "💬 Только заготовка — выбранный текст с подписью бота. Повтор регулируется отдельно."
-                    "\n\n🔔 Короткий диалог — заготовка и подсказки про звонок или время. При слове «срочно» "
-                    "пришлю тебе уведомление.\n\n🧠 ИИ — генерирует ответы по смыслу беседы после согласия. "
-                    "Выбор режима действует сразу.",
-                    options(MODES,s["mode"],"mode",1)[:2]+[[b("🧠 Настроить ИИ","ai")],
-                      [b("⚡ Короткие ответы","template")],[run]]+nav())
+            rows = options({k:MODES[k] for k in ("local","script","fixed")},s["mode"],"mode",1)
+            rows.extend([[b("🧠 Настройки ИИ","ai")],[b("⚡ Короткие ответы","template")]])
+            return ("💬 Как отвечать\nСейчас · "+mode+"\n\n"
+                    "🧠 Бесплатный ИИ — общается с первого сообщения. Без ключа и команд.\n\n"
+                    "🔔 Текст, затем ИИ — сначала твоя фраза, дальше беседа.\n\n"
+                    "✉️ Только заготовка — один и тот же текст с выбранным интервалом.\n\n"
+                    "🚨 «Срочно» работает в каждом режиме. Выбор сохраняется сразу.",rows+nav())
+        if page == "demo":
+            self.demo_until = now+600
+            s["form"] = dict(step="demo",until=self.demo_until)
+            return ("🧪 Тест бесплатного ИИ\nНапиши мне как собеседнику. Например, «Как дела?» или «Позвони завтра в 12». "
+                    "Затем попробуй «срочно».\n\nТест видишь только ты. Твои настройки и настоящие чаты не изменятся.",
+                    [[b("🏠 Завершить тест","home")]])
         if page == "ai":
+            rows = [[b("🧠 Включить бесплатный ИИ","free")],[b("🧪 Попробовать самому","demo")],
+                    [b("🎭 "+STYLES[s["style"]],"tones"),b("📏 "+LENGTHS[s["length"]],"sizes")]]
+            if self.ollama.ready:
+                rows.append([b("🖥 Локальная Ollama","mode:ollama")])
+            rows.append([b("☁️ Яндекс · платно","cloud")])
+            return ("🧠 Настройки ИИ\nСейчас · "+mode+"\n\n"
+                    "💬 Бесплатный ИИ работает на сервере бота. Поддержит короткий разговор, "
+                    "уточнит время звонка или встречи. В сложных вопросах может ошибаться.\n\n"
+                    "🔒 Без внешнего API и дневной квоты. В памяти — три пары реплик до 20 минут бездействия. "
+                    "Команда /noai оставляет только обычный текст.",rows+nav("modes"))
+        if page == "cloud":
             status = "🔑 Ключ и каталог заданы" if self.ai.ready else "🔑 В BotHost добавь YANDEX_API_KEY и YANDEX_FOLDER_ID."
-            return (f"🧠 ИИ-собеседник\n{status}\nСегодня · {s['used']} из {s['daily']} запросов\n"
+            return (f"☁️ Яндекс AI Studio · платно\n{status}\nСегодня · {s['used']} из {s['daily']} запросов\n"
                     f"{s['ai_status']}\n\nЯндекс AI Studio получает текст после согласия собеседника через /ai. "
-                    "До этого отправляю заготовку и приглашение. Отказ — /noai. "
+                    "До согласия — приглашение и локальные ответы. Отказ — /noai. "
                     "В памяти только три пары реплик на чат, до 20 минут бездействия.\n\n"
                     "💳 Запросы могут быть платными. Проверка отправит один выдуманный вопрос. "
-                    "При сбое сработает запасной текст.",
-                    [[b("✅ ИИ выбран" if s["mode"]=="ai" else "🧠 Выбрать режим ИИ","mode:ai")],
-                     [b("🧪 Проверить ИИ","probe")],
+                    "При сбое подключится бесплатный ИИ.",
+                    [[b("✅ ИИ выбран" if s["mode"]=="ai" else "☁️ Выбрать Яндекс","mode:ai")],
+                     [b("🧪 Тест Яндекса · платно","probe")],
                      [b("🎭 "+STYLES[s["style"]],"tones"),b("📏 "+LENGTHS[s["length"]],"sizes")],
                      [b("🧮 Лимит в день","budgets"),b("💬 Запасной текст","template")]]+nav("modes"))
         if page == "tones":
@@ -403,26 +468,27 @@ class Menu:
             return ("📏 Длина ответа ИИ\nЖелаемый объём ответа. Короткие ответы обычно расходуют меньше токенов.",
                     options(LENGTHS,s["length"],"size",1)+nav("ai"))
         if page == "budgets":
-            return ("🧮 Лимит ИИ\nОбщий для всех чатов. Считаются попытки, включая проверку. "
-                    "После лимита работает запасной текст. Сброс в полночь по Уфе.",
+            return ("🧮 Лимит Яндекса\nОбщий для всех чатов. Считаются попытки, включая проверку. "
+                    "После лимита работает локальный ИИ. Сброс в полночь по Уфе.",
                     options({n:str(n) for n in (10,25,50,100,200)},s["daily"],"budget")+nav("ai"))
         if page == "settings":
             return (f"⚙️ Настройки\n{mode}\n📍 {route}\n\n"
-                    f"🔁 Повтор · {INTERVALS[s['pause']]}\n✋ После твоего ответа · {BREAKS[s['manual']]}\n"
+                    f"🔁 Заготовка · {INTERVALS[s['pause']]}\n✋ После твоего ответа · {BREAKS[s['manual']]}\n"
                     f"🗓 {schedule} · Уфа\n⏲ Таймер · {TIMERS[s['timer']]}\n📚 История · {yn(s['history'])}"
                     "\n\nНажми на настройку, чтобы увидеть, как она работает.",
-                    [[b("🔁 Повторы","limits"),b("✋ Пауза","manuals")],
+                    [[b("🟢 Снять все паузы","continuous")],
+                     [b("🔁 Повторы","limits"),b("✋ Пауза","manuals")],
                      [b("🗓 Расписание и таймер","schedule")],
                      [b("📍 Где отвечать","routes"),b("👥 Получатели","audience")],
                      [b("🎛 Режим","modes"),b("🧠 ИИ","ai")],
-                     [b("🔐 История и данные","privacy")],[b("🩺 Диагностика","refresh")]]+nav())
+                     [b("📚 История","history:0"),b("🔐 Данные","privacy")],[b("🩺 Диагностика","refresh")]]+nav())
         if page == "limits":
             return ("🔁 Повтор заготовки\nКак часто отправлять один и тот же текст в одном чате. "
-                    "Вопросы в режиме ИИ и уточнения короткого диалога идут без этой паузы. "
-                    "Общий предел — 12 отправок за минуту.",options(INTERVALS,s["pause"],"interval")+nav("settings"))
+                    "Не влияет на ИИ и «срочно». В режиме «Текст, затем ИИ» это срок до нового приветствия. "
+                    "«Каждый раз» в этом режиме оставляет одно приветствие до следующего включения.",options(INTERVALS,s["pause"],"interval")+nav("settings"))
         if page == "manuals":
             return ("✋ Когда ты ответил сам\nБот отступит в этом диалоге, чтобы не перебивать. "
-                    "Пауза только для личного профиля. Снять её можно и в карточке человека.",
+                    "Пауза только для личного профиля. Снять её можно и в карточке человека. «Срочно» проходит без паузы.",
                     options(BREAKS,s["manual"],"manual")+nav("settings"))
         if page == "schedule":
             return (f"🗓 Расписание и таймер\nКаждый день · {schedule} · Уфа\n"
@@ -510,7 +576,7 @@ class Menu:
                     rows.append([b("Убрать из выбранных", "unselect:"+cid)])
                 if p["snooze"] > now:
                     text += "\n✋ Пауза до " + self.stamp(p["snooze"])
-                if p["snooze"] > now or (p["sent"] and p["sent"]+s["pause"] > now):
+                if p["snooze"] > now or (s["mode"]=="fixed" and p["sent"] and p["sent"]+s["pause"] > now):
                     rows.append([b("▶️ Снять паузу", "resume:"+cid)])
                 rows += [[b("📚 История", "h:"+cid+":0"), b("🧹 Очистить", "confirm:"+cid)],
                          [b("👥 Кому отвечать","audience")]] + nav("chats:0")

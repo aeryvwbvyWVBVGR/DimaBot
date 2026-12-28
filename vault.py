@@ -14,7 +14,7 @@ DEFAULT = "Я сейчас отошёл. Напиши, пожалуйста, ч�
 
 def initial():
     return dict(away=0, scope="selected", text=DEFAULT, pause=3600, dialogue=False,
-                mode="fixed", route="profile", manual=3600, schedule="", timer=0,
+                version=3, mode="local", route="profile", manual=3600, schedule="", timer=0,
                 until=0, style="friendly", length="normal", daily=50, used=0, budget_day="",
                 outcome="", at=0, received=0, delivered=0, error="", ai_status="",
                 history=False, conn="", reply=False, chats={}, events=[], offset=0,
@@ -46,6 +46,13 @@ class Vault:
             state = obj["state"]
             # Older builds used "dialogue" for the two local modes.
             self.s = {**initial(), **state}
+            if state.get("version", 2) < 3:
+                # A paid provider must be selected explicitly after upgrading.
+                self.s["version"] = 3
+                if state.get("mode") == "ai":
+                    self.s.update(mode="local", ai_status="")
+                    for peer in self.s["chats"].values():
+                        peer.update(ai_ok=0, ai_asked=0)
             if "mode" not in state:
                 self.s["mode"] = "script" if state.get("dialogue") else "fixed"
                 self.s["form"] = None
