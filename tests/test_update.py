@@ -35,7 +35,7 @@ class Controls(Scenario):
         self.assertEqual(sent["chat_id"], PEER)
         self.assertNotIn("business_connection_id",sent)
         self.assertNotIn("reply_markup",sent)
-        self.assertIn("ИИ-помощник",sent["text"])
+        self.assertIn("AI Assistant",sent["text"])
         self.assertEqual(self.s["delivered"],1)
         self.cmd("/stop")
         self.assertFalse(self.s["away"])
@@ -163,7 +163,7 @@ class Controls(Scenario):
         self.tap("Только заготовка")
         self.go()
         self.msg("Сообщение без особой пометки")
-        self.assertEqual(self.api.auto()[0]["text"],"🤖 Автоответ Димы\n\n"+value)
+        self.assertEqual(self.api.auto()[0]["text"],"🤖 Auto-Responder\n\n"+value)
         self.assertFalse(self.s["alerts"])
 
     def test_all_owner_pages_and_keyboard_limits(self):
@@ -379,7 +379,7 @@ class Conversation(Scenario):
         self.msg("/ai проверь")
         self.finish()
         self.assertIn("недоступен",self.api.auto()[-1]["text"])
-        self.assertIn("ИИ-помощник",self.api.auto()[-1]["text"])
+        self.assertIn("AI Assistant",self.api.auto()[-1]["text"])
         self.assertIn("Сбой",self.s["ai_status"])
 
     def test_do_not_reply_after_owner_intervenes(self):

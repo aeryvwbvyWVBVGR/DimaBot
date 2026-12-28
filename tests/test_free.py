@@ -35,7 +35,7 @@ class Free(Scenario):
         for i in [1,7]:
             self.assertIn("Отправил Диме уведомление",replies[i])
         self.assertIn("Telegram",replies[2])
-        self.assertIn("ИИ-помощник",replies[6])
+        self.assertIn("AI Assistant",replies[6])
         self.assertEqual(len(self.alerts()),2)
         self.restart()
         self.assertFalse(self.bot.process(self.last))
@@ -126,7 +126,7 @@ class Free(Scenario):
         self.msg("Что делаешь?")
         self.assertIn(self.s["text"],self.api.auto()[-1]["text"])
         self.msg("/ai Привет")
-        self.assertIn("ИИ-помощник",self.api.auto()[-1]["text"])
+        self.assertIn("AI Assistant",self.api.auto()[-1]["text"])
         self.assertNotIn("Никита",str(self.bot.memory))
         self.assertNotIn("Никита",str(self.s))
 
@@ -163,7 +163,7 @@ class Free(Scenario):
         self.assertEqual(self.s["mode"],"local")
         self.assertFalse(self.s["chats"][str(PEER)]["ai_ok"])
         self.msg("Привет")
-        self.assertIn("ИИ-помощник",self.api.auto()[-1]["text"])
+        self.assertIn("AI Assistant",self.api.auto()[-1]["text"])
 
     def test_no_pauses_keeps_recipients(self):
         self.go()
@@ -320,7 +320,7 @@ class Delivery(Scenario):
             self.bot.drain()
         self.assertTrue(future.cancelled())
         self.assertIn("Telegram",self.api.auto()[-2]["text"])
-        self.assertIn("ИИ-помощник",self.api.auto()[-1]["text"])
+        self.assertIn("AI Assistant",self.api.auto()[-1]["text"])
         self.assertFalse(self.bot.tasks)
 
     def test_urgent_before_pending_generation(self):

@@ -1,4 +1,4 @@
-"""Single-threaded Telegram state machine. Only AI HTTP calls run in workers."""
+"""Single-threaded Telegram state machine. AI calls and emoji edits run in workers."""
 from concurrent.futures import ThreadPoolExecutor
 from ai_client import Yandex, AIError, Ollama
 from local_ai import compose
@@ -8,7 +8,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from telegram_api import ApiError, MAX_FILE
 from vault import DAY
-from wording import KINDS, PRIVACY, INVITE
+from animations import Animator, COMMANDS
+from wording import KINDS, PRIVACY, INVITE, AUTO_LABEL, AI_LABEL
 from menu import Menu
 
 _URGENT = re.compile(r"\b(?:срочно+|срочн(?:ая|ый|ое|ые)|срочняк)\b", re.I)
@@ -52,6 +53,7 @@ class Bot(Menu):
         self.ai = ai if ai is not None else Yandex()
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="generation")
         self.ollama = Ollama()
+        self.fx = Animator(api)
         self.deferred = []
         self.sandbox = []
         self.demo_until = 0
@@ -92,6 +94,7 @@ class Bot(Menu):
                 d = u["deleted_business_messages"]
                 if s["conn"] and d["business_connection_id"] == s["conn"]:
                     cid = str(d["chat"]["id"])
+                    self.fx.cancel(s["conn"], int(cid), set(d["message_ids"]))
                     self.reset_context(cid)
                     self.deleted(cid, set(d["message_ids"]))
             elif "business_message" in u or "edited_business_message" in u:
@@ -121,11 +124,13 @@ class Bot(Menu):
         s["conn"] = b["id"]
         s["reply"] = bool((b.get("rights") or {}).get("can_reply", b.get("can_reply", False)))
         if not s["reply"]:
+            self.fx.cancel(b["id"])
             if s["route"] == "profile":
                 self.stop()
             self.outcome("🔒 Telegram не дал право отвечать. Проверь доступ к профилю.")
 
     def disconnect(self):
+        self.fx.cancel(self.s["conn"])
         for cid in list(self.s["chats"]):
             if not cid.startswith("d"):
                 self.forget(cid)
@@ -140,6 +145,8 @@ class Bot(Menu):
         self.reset_context()
 
     def forget(self, cid):
+        if not cid.startswith("d"):
+            self.fx.cancel(self.s["conn"], int(cid))
         self.reset_context(cid)
         self.v.forget(cid)
 
@@ -260,6 +267,8 @@ class Bot(Menu):
             if not edit:
                 self.control(m)
             return
+        if "users_shared" in m:
+            return
         cid = "d" + str(uid)
         cmd = (m.get("text") or "").strip().split(" ", 1)[0].split("@")[0].lower()
         if not edit and cmd.startswith("/") and (m.get("forward_origin") or m.get("external_reply")):
@@ -303,6 +312,21 @@ class Bot(Menu):
             return
         self.handle(m, edit, cid, outgoing)
 
+    def animate(self, name, chat_id, connection=""):
+        self.v.save()  # Never replay a command after restarting mid-animation.
+        try:
+            self.fx.start(name, chat_id, connection)
+        except ApiError as ex:
+            note = f"🎬 Telegram {ex.code}. Не удалось запустить анимацию."
+            if connection:
+                note += " Проверь доступ к чату и входящие за последние 24 часа."
+            self.s["error"] = note
+            self.outcome(note)
+            if connection:
+                self.api.call("sendMessage", chat_id=self.owner, text=note, protect_content=True)
+            else:
+                self.show("animations", note=note)
+
     def handle(self, m, edit, cid, outgoing):
         if any(m.get(k) for k in ("sender_business_bot", "is_from_offline", "via_bot", "is_automatic_forward")):
             return
@@ -314,6 +338,13 @@ class Bot(Menu):
         tail = fields[1] if len(fields) == 2 else ""
         # A forwarded command cannot authorize processing or change preferences.
         if cmd and (m.get("forward_origin") or m.get("external_reply")):
+            return
+        # Only a command typed by the owner can start an effect. It neither
+        # snoozes the auto-responder nor enters chat history or the AI context.
+        if cmd in COMMANDS:
+            if (outgoing and not edit and raw.lower() == cmd and fresh and eligible(m)
+                    and now - m["date"] <= 60 and not m.get("edit_date")):
+                self.animate(cmd[1:], int(cid), s["conn"])
             return
         if not outgoing and not edit and cmd == "/forget":
             self.forget(cid)
@@ -329,6 +360,8 @@ class Bot(Menu):
                 p.update(ai_ok=0, ai_asked=0, ai_declined=True)
                 if cmd != "/noai":
                     p["optout"] = True
+                    if not cid.startswith("d"):
+                        self.fx.cancel(s["conn"], int(cid))
             if fresh:
                 self.say(cid, ("ИИ отключён. Снова включить — /ai." if cmd == "/noai" else
                                "Автоответы остановлены. Вернуть их можно через /resume."), False)
@@ -636,10 +669,12 @@ class Bot(Menu):
         s = self.s
         params = {} if cid.startswith("d") else {"business_connection_id": s["conn"]}
         self.v.save()  # Checkpoint the update ID before the non-idempotent send.
-        prefix = "🧠 ИИ-помощник Димы" if generated else "🤖 Автоответ Димы"
+        prefix = AI_LABEL if generated else AUTO_LABEL
         try:
             result = self.api.call("sendMessage", chat_id=int(cid.removeprefix("d")),
                                    text=prefix + "\n\n" + text,
+                                   entities=[dict(type="bold", offset=0,
+                                                  length=len(prefix.encode("utf-16-le"))//2)],
                                    link_preview_options={"is_disabled": True}, **params)
         except ApiError as ex:
             hint = {400:"проверь подключение и доступ к чату", 403:"боту запрещено писать",

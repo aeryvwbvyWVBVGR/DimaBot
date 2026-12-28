@@ -31,6 +31,7 @@ def configure_menu(api, owner):
     commands = [("start","Открыть меню"), ("stop","Остановить автоответы"),
                 ("test","Попробовать бесплатный ИИ"), ("free","Выбрать и включить бесплатный ИИ"),
                 ("status","Проверить подключение и причины пропусков"),
+                ("animations","Посмотреть анимации"), ("stopfx","Остановить предпросмотр"),
                 ("settings","Открыть настройки"),
                 ("preview","Посмотреть пример ответа"), ("privacy","Как работают данные"),
                 ("forget","Удалить историю после подтверждения")]
@@ -190,6 +191,7 @@ def main():
         try:
             return poll(bot, lambda: done)
         finally:
+            bot.fx.close()
             bot.reset_context()
             bot.pool.shutdown(wait=False, cancel_futures=True)
 

@@ -58,7 +58,7 @@ class Integration(unittest.TestCase):
                         stop["fn"]()
                 elif method == "sendMessage":
                     answer = {"text":payload["text"],"date":now,"message_id":100+len(calls)}
-                    if "🧠 ИИ-помощник" in payload["text"]:
+                    if "✨ AI Assistant" in payload["text"]:
                         if len(turns)==1:
                             pending.append(incoming(PEER,"А если дождь?",True))
                         else:

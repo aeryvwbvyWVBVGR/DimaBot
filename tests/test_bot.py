@@ -85,6 +85,7 @@ class Scenario(unittest.TestCase):
         self.s = self.v.s
         self.bot = Bot(self.api,self.v,lambda:self.api.t)
         self.addCleanup(self.bot.pool.shutdown)
+        self.addCleanup(self.bot.fx.close)
 
     def update(self,**kw):
         self.i += 1

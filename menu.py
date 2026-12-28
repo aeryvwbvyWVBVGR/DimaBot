@@ -1,9 +1,13 @@
 """Private, owner-only controls. Only short action codes enter callback_data."""
 import re
 from html import escape
+from unicodedata import east_asian_width
 from secrets import token_hex
 
 from ai_client import AIError
+from animations import COMMANDS, LABELS
+from picker import Picker, CANCEL, valid_id
+from wording import AI_LABEL, AUTO_LABEL
 from local_ai import compose
 from telegram_api import ApiError
 from wording import (BREAKS, CATEGORIES, INTERVALS, KINDS, LENGTHS, MODES, PRESETS,
@@ -38,26 +42,57 @@ def channel(cid):
     return "🤖 Бот" if cid.startswith("d") else "👤 Профиль"
 
 
-def valid_id(uid, owner, bot):
-    return bool(re.fullmatch(r"[1-9][0-9]{0,15}", uid) and int(uid) < 2**52
-                and int(uid) not in (owner, bot))
+def width(text):
+    return sum(2 if east_asian_width(c) in "WF" or c in "MWЖШЩЮЫФшщжю—" else 1
+               for c in text if c not in "\ufe0f\u200d")
 
 
-class Menu:
+def compact(rows):
+    # Telegram gives buttons sharing a row equal widths, even for long names.
+    result = []
+    for row in rows:
+        for button in row:
+            text = button["text"]
+            if width(text) > 31:
+                while width(text) > 30:
+                    text = text[:-1]
+                button["text"] = text.rstrip()+"…"
+        if len(row) == 2 and any(width(b["text"]) > 16 for b in row):
+            result.extend([[b] for b in row])
+        else:
+            result.append(row)
+    return result
+
+
+class Menu(Picker):
     def control(self, m):
         if (m.get("chat", {}).get("type") != "private" or m.get("business_connection_id")
                 or m.get("chat", {}).get("id") != self.owner
                 or m.get("from", {}).get("id") != self.owner):
             return
+        if "users_shared" in m:
+            return self.shared_users(m)
         text = m.get("text", "").strip()
+        if text == CANCEL and self.s.get("picker_open"):
+            return self.show("audience", note="Изменений нет.")
+        if text.lower() in COMMANDS:
+            if (not any(m.get(k) for k in ("forward_origin","external_reply","via_bot","edit_date"))
+                    and -20 <= self.now()-m.get("date", 0) <= 60):
+                return self.animate(text[1:].lower(), self.owner)
+            return
         match = re.fullmatch(r"/start(?:@\w+)? bizChat([1-9]\d{0,15})", text)
         if match and valid_id(match[1], self.owner, self.me) and self.chat(match[1]):
             return self.show("p:"+match[1])
         cmd = text.split(" ", 1)[0].split("@")[0]
+        if (m.get("forward_origin") or m.get("external_reply")) and cmd.startswith("/"):
+            if not self.s["form"] or self.s["form"]["step"] != "add":
+                return
+            cmd = ""
         if cmd == "/stop":
             self.stop()
             return self.show("home", note="⏸ Ответы выключены. История управляется отдельно.")
-        pages = {"/forget":"purge", "/privacy":"privacy", "/preview":"preview",
+        pages = {"/animations":"animations", "/add":"add", "/people":"pick",
+                 "/forget":"purge", "/privacy":"privacy", "/preview":"preview",
                  "/menu":"home", "/start":"home", "/cancel":"home", "/status":"refresh",
                  "/settings":"settings", "/help":"link", "/test":"demo", "/free":"free"}
         if cmd in pages:
@@ -66,6 +101,8 @@ class Menu:
         if not form or form["until"] <= self.now():
             return self.show("home")
         step = form["step"]
+        if step == "pick":
+            return self.show("add", note="Для ручного выбора перешли сообщение или введи ID.")
         if step == "demo":
             if not text:
                 return self.show("demo",note="Для теста напиши текстовое сообщение.")
@@ -104,7 +141,7 @@ class Menu:
             self.sandbox = (self.sandbox + [(text,answer)])[-3:]
         self.demo_until = self.now()+600
         s["form"] = dict(step="demo",until=self.demo_until)
-        return self.render(None, "🧪 Тест ИИ\n"+answer+"\n\nМожно продолжать разговор.",
+        return self.render(None, "🧪 Тест ИИ\n"+(AUTO_LABEL if self.urgent_text(text) else AI_LABEL)+"\n\n"+answer+"\n\nМожно продолжать разговор.",
                            [[b("🔄 Начать заново","demo"), b("🏠 Завершить","home")]])
 
     def callback(self, q):
@@ -128,7 +165,7 @@ class Menu:
         if rest:
             html += "\n\n" + escape(rest.lstrip("\n"))
         payload = dict(chat_id=self.owner, text=html, parse_mode="HTML",
-                       reply_markup={"inline_keyboard": rows}, link_preview_options={"is_disabled":True})
+                       reply_markup={"inline_keyboard": compact(rows)}, link_preview_options={"is_disabled":True})
         if mid:
             try:
                 self.api.call("editMessageText", message_id=mid, **payload)
@@ -192,13 +229,23 @@ class Menu:
         s, now = self.s, self.now()
         bits = cmd.split(":")
         page, arg = bits[0], bits[1] if len(bits)>1 else ""
-        self.sandbox.clear()
-        if page not in ("review", "save"):
-            s["form"] = None
+        if page == "fx" and arg in {*LABELS, "stopfx"}:
+            return self.animate(arg, self.owner)
         if page == "closemedia":
             if mid:
                 self.api.call("deleteMessage", chat_id=self.owner, message_id=mid)
             return
+        if page == "applypick":
+            return self.apply_picker(bits, mid)
+        if page == "save" and s["form"] and arg != s["form"].get("nonce"):
+            return
+        if s.get("picker_open"):
+            mid = self.hide_picker() or mid
+        self.sandbox.clear()
+        if page not in ("review", "save", "picked"):
+            s["form"] = None
+        if page == "pick":
+            return self.open_picker(mid)
         if page == "refresh":
             note, page = self.refresh(), "status"
         if page == "away":
@@ -341,15 +388,33 @@ class Menu:
                 summary = "✉️ "+s["text"][:110]+("…" if len(s["text"])>110 else "")
                 if s["mode"]=="fixed":
                     summary += "\n🔁 Повтор · "+INTERVALS[s["pause"]]
-            rows = [[run]]
-            if s["mode"]!="local":
-                rows.append([b("🧠 Включить бесплатный ИИ","free")])
-            rows += [[b("💬 Режим","modes"),b("👥 Кому отвечать","audience")],
-                     [b("✍️ Свой текст","type"),b("⚡ Заготовки","template")],
-                     [b("🧪 Тест ИИ","demo"),b("🩺 Проверка","refresh")],
-                     [b("⚙️ Настройки","settings"),b("💬 Мои чаты","chats:0")]]
-            return (f"⚡ DimaBot 3.0\n{status}{info}\n\n{mode}\n{summary}\n\n"
-                    f"👥 {scope}\n📍 {route}\n🕓 {schedule} · Уфа",rows)
+            rows = [[run], [b("💬 Ответы","modes"), b("👥 Кому отвечать","audience")],
+                    [b("🎬 Анимации","animations"), b("⚙️ Настройки","settings")]]
+            return (f"⚡ DimaBot 4.0\n{status}{info}\n\n{mode}\n{summary}\n\n"
+                    f"👥 {scope}\n📍 {route}" +
+                    (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
+        if page == "animations":
+            choices = grid([b(title, "fx:"+code) for code, title in LABELS.items()])
+            guide = "\n".join(f"{title}   /{code}" for code, title in LABELS.items())
+            return ("🎬 Анимации\nНажми кнопку для просмотра здесь. Чтобы показать другу, "
+                    "сам отправь команду в его личный чат.\n\n"+guide+
+                    "\n\n⏹ /stopfx остановит эффект в этом чате.\n\n"
+                    "Нужны подключённый профиль, право отвечать и входящее за 24 часа. "
+                    "Команда останется в переписке.",
+                    choices+[[b("⏹ Стоп","fx:stopfx")]]+nav())
+        if page == "picked" and s["form"] and s["form"]["step"] == "picked":
+            form = s["form"]
+            names = "\n".join("• "+name for name in form["people"].values())
+            action = "applypick:"+form["nonce"]+":"
+            if form["route"] == "both":
+                buttons = [[b("👤 Профиль",action+"profile"),b("🤖 Бот",action+"direct")],
+                           [b("🔀 Добавить в оба",action+"both")]]
+            else:
+                buttons = [[b("✅ Добавить в выбранные",action+form["route"])]]
+            return ("👥 Подтвердить выбор?\n"+names+"\n\n📍 "+route+
+                    "\n\nВключу режим «Выбранным». Сохраню прежний список, исключения и отказы. "
+                    "Никому не напишу. Доступ к чатам профиля задаётся в Telegram.",
+                    buttons+[[b("❌ Отмена","audience")]])
         if page == "status":
             last = (self.stamp(s["at"])+" · "+s["outcome"]) if s["at"] else "Пока нет входящих событий."
             info = ("Попроси друга написать обычное сообщение прямо боту." if s["route"]=="direct" else
@@ -379,13 +444,14 @@ class Menu:
                             s["route"],"route",1)+[[b("🔌 Подключение","link")]]+nav("audience"))
         if page == "audience":
             return (f"👥 Кому отвечать\n📍 {route}\nСейчас · {scope}\n\n"
-                    "🌍 Всем — включая новые личные чаты, кроме исключённых.\n\n"
-                    "⭐ Выбранным — только отмеченным в «Моих чатах». Исключения действуют в обоих режимах. "
-                    "В профиле доступны только чаты, разрешённые в Telegram.",
+                    "🌍 Всем — даже новым собеседникам.\n"
+                    "⭐ Выбранным — только людям из списка.\n\n"
+                    "Исключения и отказы действуют всегда. В профиле нужен доступ к чату в Telegram.",
                     [[b(("✓ " if s["scope"]=="all" else "")+"🌍 Всем","all"),
                       b(("✓ " if s["scope"]=="selected" else "")+"⭐ Выбранным","selected")],
-                     [b("💬 Мои чаты","chats:0"),b("➕ Добавить","add")],
-                     [b("📍 Где отвечать","routes")],[run]]+nav())
+                     [b("➕ Выбрать людей","pick")],
+                     [b("💬 Мои чаты","chats:0"), b("📍 Где отвечать","routes")],
+                     [run]]+nav())
         if page in {"add","type","hours"}:
             s["form"] = dict(step=page, until=now+600)
             if page == "add":
@@ -405,14 +471,14 @@ class Menu:
             return (f"⚡ Короткие ответы\n{mode}\n\n💬 Текущий текст\n{s['text']}\n\n"
                     f"Выбери один из {len(TEMPLATES)} вариантов или напиши свой. До сохранения текст не поменяется.",
                     grid([b(name,f"cat:{i}") for i,name in enumerate(CATEGORIES)])+
-                    [[b("✍️ Свой текст","type"),b("👁 Пример","preview")],[b("💬 Только заготовка","mode:fixed")],[b("🎛 Режим ответа","modes")]]+nav())
+                    [[b("✍️ Свой текст","type"),b("👁 Пример","preview")],[b("💬 Только заготовка","mode:fixed")]]+nav("modes"))
         if page == "cat" and arg.isdecimal() and int(arg)<len(CATEGORIES):
             items = [(i, name, value) for i,(category,name,value) in enumerate(PRESETS) if category==int(arg)]
             return (CATEGORIES[int(arg)] + "\n" + "\n\n".join(name+"\n"+value for i,name,value in items),
                     grid([b(name, f"preset:{i}") for i,name,_ in items])+nav("template"))
         if page == "review" and s["form"] and s["form"]["step"]=="review":
             form = s["form"]
-            return ("👁 Проверка  ·  2 из 2\n🤖 Автоответ Димы\n\n"+form["value"]+
+            return ("👁 Проверка  ·  2 из 2\n" + AUTO_LABEL + "\n\n"+form["value"]+
                     ("\n\nМожно включить заготовку после сохранения." if s["mode"] not in ("fixed","script") else ""),
                     [[b("✅ Сохранить","save:"+form["nonce"]),b("✍️ Изменить","type")]]+nav("template"))
         if page == "preview":
@@ -423,10 +489,11 @@ class Menu:
                 extra = "\n\n" + INVITE
             if s["history"]:
                 extra += "\n\nℹ️ Без согласия на историю добавится приглашение /agree."
-            return ("👁 Пример заготовки\n🤖 Автоответ Димы\n\n"+s["text"]+extra,nav("template"))
+            return ("👁 Пример заготовки\n" + AUTO_LABEL + "\n\n"+s["text"]+extra,nav("template"))
         if page == "modes":
             rows = options({k:MODES[k] for k in ("local","script","fixed")},s["mode"],"mode",1)
-            rows.extend([[b("🧠 Настройки ИИ","ai")],[b("⚡ Короткие ответы","template")]])
+            rows.extend([[b("⚡ Короткие ответы","template")],
+                         [b("✍️ Свой текст","type"), b("🧠 Настройки ИИ","ai")]])
             return ("💬 Как отвечать\nСейчас · "+mode+"\n\n"
                     "🧠 Бесплатный ИИ — общается с первого сообщения. Без ключа и команд.\n\n"
                     "🔔 Текст, затем ИИ — сначала твоя фраза, дальше беседа.\n\n"
@@ -439,7 +506,7 @@ class Menu:
                     "Затем попробуй «срочно».\n\nТест видишь только ты. Твои настройки и настоящие чаты не изменятся.",
                     [[b("🏠 Завершить тест","home")]])
         if page == "ai":
-            rows = [[b("🧠 Включить бесплатный ИИ","free")],[b("🧪 Попробовать самому","demo")],
+            rows = [[b("🧪 Тест ИИ","demo")],
                     [b("🎭 "+STYLES[s["style"]],"tones"),b("📏 "+LENGTHS[s["length"]],"sizes")]]
             if self.ollama.ready:
                 rows.append([b("🖥 Локальная Ollama","mode:ollama")])
@@ -459,8 +526,7 @@ class Menu:
                     "При сбое подключится бесплатный ИИ.",
                     [[b("✅ ИИ выбран" if s["mode"]=="ai" else "☁️ Выбрать Яндекс","mode:ai")],
                      [b("🧪 Тест Яндекса · платно","probe")],
-                     [b("🎭 "+STYLES[s["style"]],"tones"),b("📏 "+LENGTHS[s["length"]],"sizes")],
-                     [b("🧮 Лимит в день","budgets"),b("💬 Запасной текст","template")]]+nav("modes"))
+                     [b("🧮 Лимит в день","budgets")]]+nav("ai"))
         if page == "tones":
             return ("🎭 Тон ИИ\nДружелюбно — на ты и с эмодзи. По делу — на вы и без эмодзи. "
                     "По-свойски — легко и с юмором.", options(STYLES,s["style"],"tone",1)+nav("ai"))
@@ -470,18 +536,16 @@ class Menu:
         if page == "budgets":
             return ("🧮 Лимит Яндекса\nОбщий для всех чатов. Считаются попытки, включая проверку. "
                     "После лимита работает локальный ИИ. Сброс в полночь по Уфе.",
-                    options({n:str(n) for n in (10,25,50,100,200)},s["daily"],"budget")+nav("ai"))
+                    options({n:str(n) for n in (10,25,50,100,200)},s["daily"],"budget")+nav("cloud"))
         if page == "settings":
             return (f"⚙️ Настройки\n{mode}\n📍 {route}\n\n"
                     f"🔁 Заготовка · {INTERVALS[s['pause']]}\n✋ После твоего ответа · {BREAKS[s['manual']]}\n"
                     f"🗓 {schedule} · Уфа\n⏲ Таймер · {TIMERS[s['timer']]}\n📚 История · {yn(s['history'])}"
                     "\n\nНажми на настройку, чтобы увидеть, как она работает.",
-                    [[b("🟢 Снять все паузы","continuous")],
-                     [b("🔁 Повторы","limits"),b("✋ Пауза","manuals")],
-                     [b("🗓 Расписание и таймер","schedule")],
-                     [b("📍 Где отвечать","routes"),b("👥 Получатели","audience")],
-                     [b("🎛 Режим","modes"),b("🧠 ИИ","ai")],
-                     [b("📚 История","history:0"),b("🔐 Данные","privacy")],[b("🩺 Диагностика","refresh")]]+nav())
+                    [[b("🔁 Повторы","limits"), b("✋ Пауза","manuals")],
+                     [b("🗓 Расписание","schedule"), b("🟢 Без пауз","continuous")],
+                     [b("📚 История","history:0"), b("🔐 Данные","privacy")],
+                     [b("🔌 Профиль","link"), b("🩺 Диагностика","refresh")]]+nav())
         if page == "limits":
             return ("🔁 Повтор заготовки\nКак часто отправлять один и тот же текст в одном чате. "
                     "Не влияет на ИИ и «срочно». В режиме «Текст, затем ИИ» это срок до нового приветствия. "
@@ -522,7 +586,7 @@ class Menu:
                     "💬 Мои чаты\n✓ выбран   ·   — не выбран   ·   × исключён\n👤 профиль   ·   🤖 чат с ботом")
             if not ids:
                 text += ("\n\nПока нет сохранённых сообщений. Проверь настройки и согласие собеседника."
-                         if hist else "\n\nЗдесь появятся доступные чаты после новых сообщений. Можно добавить ID вручную.")
+                         if hist else "\n\nЗдесь появятся новые диалоги. Можно выбрать людей заранее.")
             rows = []
             for cid in ids[index*7:index*7+7]:
                 p = s["chats"][cid]
@@ -536,8 +600,8 @@ class Menu:
             if turn:
                 rows.append(turn)
             if not hist:
-                rows.append([b("Добавить по ID", "add")])
-            rows += nav("home" if hist else "audience")
+                rows.append([b("➕ Выбрать","pick"), b("ID / пересылка","add")])
+            rows += nav("settings" if hist else "audience")
         else:
             cid = bits[1]
             p = s["chats"].get(cid)
@@ -552,7 +616,7 @@ class Menu:
             elif page in ("h","view","old","file"):
                 text, rows = self.history_page(cid, p, bits, KINDS)
             else:
-                if page == "allow":
+                if page == "allow" and not p.get("optout"):
                     p.update(allow=True, mute=False)
                 if page == "unselect":
                     self.reset_context(cid)
@@ -571,9 +635,17 @@ class Menu:
                         + ("\n📍 Канал выключен" if not self.route_matches(cid) else "")
                         + ("\n📚 История разрешена" if p["consent"] else "\n📚 История выключена")
                         + ("\n🧠 ИИ разрешён" if p.get("ai_ok") else "") + last)
-                rows = [[b("⭐ Выбрать", "allow:"+cid), b("🚫 Исключить", "mute:"+cid)]]
-                if p["allow"] and s["scope"]=="selected":
-                    rows.append([b("Убрать из выбранных", "unselect:"+cid)])
+                rows = []
+                if not p.get("optout"):
+                    if p["mute"]:
+                        rows.append([b("⭐ Вернуть в список", "allow:"+cid)])
+                    elif p["allow"] and s["scope"]=="selected":
+                        rows.extend([[b("Убрать из выбранных", "unselect:"+cid)],
+                                     [b("🚫 Исключить везде", "mute:"+cid)]])
+                    elif s["scope"]=="selected":
+                        rows.append([b("⭐ Выбрать", "allow:"+cid), b("🚫 Исключить", "mute:"+cid)])
+                    else:
+                        rows.append([b("🚫 Исключить", "mute:"+cid)])
                 if p["snooze"] > now:
                     text += "\n✋ Пауза до " + self.stamp(p["snooze"])
                 if p["snooze"] > now or (s["mode"]=="fixed" and p["sent"] and p["sent"]+s["pause"] > now):
@@ -595,7 +667,8 @@ class Menu:
                 desc = ("Удалено" if e.get("deleted") else
                         ("✎ " if e.get("changes") else "")+
                         (" ".join(e["text"].split())[:25] or kinds[e["kind"]]))
-                rows.append([b(f"{self.stamp(e['date'])}  {e['side']} · {desc}", f"view:{cid}:{e['id']}:0")])
+                side = {"Собеседник":"📥", "Я":"📤", "Бот":"🤖"}.get(e["side"], "💬")
+                rows.append([b(f"{side} {self.stamp(e['date'])} · {desc}", f"view:{cid}:{e['id']}:0")])
             switch = []
             if n:
                 switch.append(b("‹ Новее", f"h:{cid}:{n-1}"))
