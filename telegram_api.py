@@ -1,17 +1,19 @@
 """Small Telegram Bot API client. Never log URLs, tokens or response bodies."""
 import json
+from http.client import HTTPException
 import re
 import secrets
 from urllib import error, request
 
 MB = 1024 * 1024
 MAX_FILE = 10 * MB
-UPDATES = ["message", "callback_query", "business_connection", "business_message",
+UPDATES = ["message", "edited_message", "callback_query", "business_connection", "business_message",
            "edited_business_message", "deleted_business_messages"]
 
 
 class ApiError(Exception):
-    def __init__(self, code=0, retry_after=0):
+    def __init__(self, code=0, retry_after=0, unchanged=False):
+        self.unchanged = unchanged
         self.code = code
         self.retry_after = retry_after
         super().__init__(f"Telegram API ({code})")
@@ -37,15 +39,17 @@ class Telegram:
             with self._opener.open(req, timeout=timeout) as response:
                 obj = json.load(response)
         except error.HTTPError as ex:
-            code, retry = ex.code, 0
+            code, retry, same = ex.code, 0, False
             try:
-                retry = int(json.loads(ex.read(65536)).get("parameters", {}).get("retry_after", 0))
-            except (ValueError, AttributeError, OSError):
+                body = json.loads(ex.read(65536))
+                same = "message is not modified" in str(body.get("description", "")).lower()
+                retry = int(body.get("parameters", {}).get("retry_after", 0))
+            except (ValueError, TypeError, AttributeError, OSError, HTTPException):
                 pass
             finally:
                 ex.close()
-            raise ApiError(code, retry) from None
-        except (OSError, ValueError, TimeoutError, EOFError):
+            raise ApiError(code, retry, same) from None
+        except (HTTPException, OSError, ValueError, TimeoutError, EOFError):
             raise ApiError() from None
         if not obj.get("ok"):
             raise ApiError(obj.get("error_code", 0), obj.get("parameters", {}).get("retry_after", 0))
@@ -64,7 +68,7 @@ class Telegram:
         try:
             with self._opener.open(self._files + path, timeout=20) as res:
                 data = res.read(MAX_FILE + 1)
-        except (OSError, ValueError):
+        except (HTTPException, OSError, ValueError):
             raise ApiError() from None
         if not data or len(data) > MAX_FILE or f.get("file_size", len(data)) != len(data):
             raise ApiError(413)

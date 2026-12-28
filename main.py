@@ -17,17 +17,24 @@ from vault import Vault, DAY
 def validate(api):
     me = api.call("getMe")
     if not me.get("can_connect_to_business"):
-        raise ValueError("Включи Secretary Mode для бота в @BotFather.")
+        print("Профиль недоступен без Secretary Mode. Чат с ботом доступен.", flush=True)
     if api.call("getWebhookInfo").get("url"):
         raise ValueError("У бота уже работает webhook. Возьми отдельного бота. Webhook оставлен без изменений.")
     return me
 
 
-def configure_menu(api):
+def configure_menu(api, owner):
+    public = [("start","Познакомиться с помощником"), ("privacy","Как работают данные"),
+              ("noai","Отключить ИИ"), ("quiet","Остановить автоответы"),
+              ("resume","Снять отказ от автоответов"), ("forget","Стереть мои данные")]
+    api.call("setMyCommands", commands=[dict(command=k,description=v) for k,v in public])
     commands = [("start","Открыть меню"), ("stop","Остановить автоответы"),
+                ("status","Проверить подключение и причины пропусков"),
+                ("settings","Открыть настройки"),
                 ("preview","Посмотреть пример ответа"), ("privacy","Как работают данные"),
-                ("forget","Собеседнику — стереть данные своего чата")]
-    api.call("setMyCommands", commands=[dict(command=k,description=v) for k,v in commands])
+                ("forget","Удалить историю после подтверждения")]
+    api.call("setMyCommands", scope={"type":"chat", "chat_id":owner},
+             commands=[dict(command=k,description=v) for k,v in commands])
 
 
 def poll(bot, stopping, sleep=time.sleep):
@@ -36,13 +43,13 @@ def poll(bot, stopping, sleep=time.sleep):
     while not stopping():
         now = bot.now()
         if now-last_cleanup >= 120:
-            bot.v.prune(now)
+            bot.cleanup()
             bot.v.save()
             last_cleanup = now
         offset = bot.s["offset"] if now-bot.s["batch_time"] < 7*DAY else 0
         try:
             batch = bot.api.call("getUpdates", offset=offset, allowed_updates=UPDATES,
-                                 timeout=22, limit=25)
+                                 timeout=1 if bot.tasks else 22, limit=25)
         except ApiError as ex:
             if ex.code in (401, 404, 409):
                 print("Проверь токен и отсутствие второй копии бота.", ex.code, flush=True)
@@ -63,6 +70,13 @@ def poll(bot, stopping, sleep=time.sleep):
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as ex:
                 # A malformed update must not block other chats. No user payload in logs.
                 print("Пропущено обновление:", type(ex).__name__, flush=True)
+        if not stopping() and bot.tasks and len(batch) < 25:
+            try:
+                bot.drain()
+            except ApiError as ex:
+                print("Ошибка доставки ответа ИИ. Telegram", ex.code, flush=True)
+                if ex.retry_after:
+                    sleep(ex.retry_after)
     return 0
 
 
@@ -154,21 +168,29 @@ def main():
     with (root/"run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         vault = Vault(root, data_key(token, me["id"]), owner, me["id"])
-        bot = Bot(api, vault)
+        bot = Bot(api, vault, secretary=bool(me.get("can_connect_to_business")))
         if bot.s["conn"]:
             try:
                 conn = api.call("getBusinessConnection", business_connection_id=bot.s["conn"])
             except ApiError as ex:
                 if ex.code not in (400,403):
                     raise
-                vault.forget()
-                bot.s.update(conn="", reply=False, away=0, history=False, scope="selected")
+                # A temporary lookup error must not erase the archive.
+                bot.s.update(conn="", reply=False)
+                bot.outcome("🔌 Проверь подключение профиля. Жду новое сообщение.")
             else:
                 bot.connection(conn)
             vault.save()
-        configure_menu(api)
+        try:
+            configure_menu(api, owner)
+        except ApiError as ex:
+            print("Меню команд не обновилось. Используй /start. Код", ex.code, flush=True)
         print("DimaBot запущен. Для управления открой /start.", flush=True)
-        return poll(bot, lambda: done)
+        try:
+            return poll(bot, lambda: done)
+        finally:
+            bot.reset_context()
+            bot.pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

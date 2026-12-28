@@ -13,7 +13,10 @@ DEFAULT = "Я сейчас отошёл. Напиши, пожалуйста, ч�
 
 
 def initial():
-    return dict(away=0, scope="selected", text=DEFAULT, pause=3600, dialogue=True,
+    return dict(away=0, scope="selected", text=DEFAULT, pause=3600, dialogue=False,
+                mode="fixed", route="profile", manual=3600, schedule="", timer=0,
+                until=0, style="friendly", length="normal", daily=50, used=0, budget_day="",
+                outcome="", at=0, received=0, delivered=0, error="", ai_status="",
                 history=False, conn="", reply=False, chats={}, events=[], offset=0,
                 batch_time=0, form=None, rates=[], alerts=[], days=7)
 
@@ -40,7 +43,12 @@ class Vault:
             obj = json.loads(self.cipher.decrypt(self.file.read_bytes()))
             if obj["who"] != self.who:
                 raise ValueError("База принадлежит другому владельцу или боту")
-            self.s = obj["state"]
+            state = obj["state"]
+            # Older builds used "dialogue" for the two local modes.
+            self.s = {**initial(), **state}
+            if "mode" not in state:
+                self.s["mode"] = "script" if state.get("dialogue") else "fixed"
+                self.s["form"] = None
         else:
             self.s = initial()
         self.gc = True
@@ -72,6 +80,8 @@ class Vault:
 
     def prune(self, now):
         s = self.s
+        if s["until"] and now >= s["until"]:
+            s.update(away=0, until=0, outcome="⏲ Автоответы выключил таймер.", at=now)
         old = len(s["events"])
         s["events"] = [e for e in s["events"] if e["date"] > now - s["days"] * DAY][-2500:]
         if old != len(s["events"]):
