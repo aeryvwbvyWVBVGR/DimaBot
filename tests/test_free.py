@@ -31,7 +31,7 @@ class Free(Scenario):
             self.assertEqual(len(self.api.auto()),n)
         replies = [m["text"] for m in self.api.auto()]
         for i in [0,8]:
-            self.assertIn("Если важно",replies[i])
+            self.assertIn("напиши «срочно»",replies[i])
         self.assertIn("AI Assistant", replies[5])  # Still talking after 5 min, no repeated greeting.
         for i in [1,7]:
             self.assertIn("Отправил Диме уведомление",replies[i])

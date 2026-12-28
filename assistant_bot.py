@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 from telegram_api import ApiError, MAX_FILE
 from vault import DAY
 from animations import Animator, COMMANDS
-from wording import KINDS, PRIVACY, INVITE, AUTO_LABEL, AI_LABEL
+from wording import KINDS, PRIVACY, INVITE, AUTO_LABEL, AI_LABEL, with_hint
+from alarms import Alarms
 from menu import Menu
 from presence import Activity, Phone
 from moderation import Moderation, COMMANDS as FILTER_COMMANDS
@@ -42,7 +43,7 @@ def label(obj):
     return " ".join((s or obj.get("username") or str(obj["id"])).split())[:45]
 
 
-class Bot(Menu, Moderation, Activity):
+class Bot(Menu, Moderation, Activity, Alarms):
     urgent_text = staticmethod(is_urgent)
 
     def __init__(self, api, vault, clock=time.time, ai=None, secretary=True):
@@ -53,6 +54,7 @@ class Bot(Menu, Moderation, Activity):
         self.clock = clock
         self.phone = Phone(clock)
         self.phone_seq = 0
+        self.call_job = None
         self.secretary = secretary
         self.ai = ai if ai is not None else Yandex()
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="generation")
@@ -112,6 +114,7 @@ class Bot(Menu, Moderation, Activity):
                 self.inbox(u["message"], False)
         finally:
             self.v.prune(now)
+            self.prune_alarm()
             self.v.save()
         return True
 
@@ -146,7 +149,8 @@ class Bot(Menu, Moderation, Activity):
         self.outcome("🔌 Профиль отключён. Подключи его заново в Telegram.")
 
     def stop(self):
-        self.s.update(away=0, until=0)
+        self.clear_alarm()
+        self.s.update(away=0, until=0, standby_until=0)
         self.reset_context()
 
     def forget(self, cid):
@@ -168,6 +172,7 @@ class Bot(Menu, Moderation, Activity):
         self.sync_phone()
         now = self.now()
         self.v.prune(now)
+        self.prune_alarm()
         if self.demo_until <= now:
             self.sandbox.clear()
         if not self.s["away"]:
@@ -213,7 +218,8 @@ class Bot(Menu, Moderation, Activity):
             return "⏸ Автоответы выключены. Нажми «Включить»."
         if not -20 <= now - date <= 180 or date < s["away"]:
             return "🕓 Старое сообщение. Жду новое."
-        if date < s["resume_at"] or (date < s["activity_until"] <= now):
+        if (date < s["resume_at"] or date < s["activity_until"] <= now
+                or date < s["standby_until"] <= now):
             return "⏸ Сообщение получено во время общей паузы."
         if not urgent and (note := self.active_note()):
             return note
@@ -434,8 +440,8 @@ class Bot(Menu, Moderation, Activity):
         if not cmd:
             self.record(cid, m, "Собеседник")
         s["received"] += 1
-        urgent = (not cmd and not m.get("forward_origin") and not m.get("external_reply")
-                  and is_urgent(raw or m.get("caption", "")))
+        urgent = (cmd in ("", "/ai") and not m.get("forward_origin") and not m.get("external_reply")
+                  and is_urgent(tail if cmd else raw or m.get("caption", "")))
         reason = self.blocked(cid, p, m["date"], urgent)
         if reason:
             self.outcome(reason, p)
@@ -449,9 +455,6 @@ class Bot(Menu, Moderation, Activity):
             self.urgent(cid, p, m["date"])
             return
         mode = s["mode"]
-        if cmd == "/ai" and is_urgent(tail):
-            self.urgent(cid,p,m["date"])
-            return
         if cmd == "/ai" and mode in {"local","script","ollama"}:
             p.update(ai_declined=False)
             raw = tail.strip()
@@ -475,7 +478,7 @@ class Bot(Menu, Moderation, Activity):
             self.send_template(cid, p)
             return
         if mode == "script" and not cmd and not self.waiting(cid) and not self.template_active(p):
-            self.send_template(cid, p, "\n\nЕсли важно, напиши «срочно».")
+            self.send_template(cid, p)
             return
         if not raw or m.get("forward_origin") or m.get("external_reply"):
             self.deliver(cid, p, "Могу ответить на текст. Напиши свой вопрос сообщением.")
@@ -493,7 +496,7 @@ class Bot(Menu, Moderation, Activity):
         at, gap = p.get("template_at", 0), self.s["pause"]
         return bool(at and at >= self.s["away"] and (not gap or self.now()-at < gap))
 
-    def send_template(self, cid, p, extra=""):
+    def send_template(self, cid, p):
         if self.template_active(p):
             gap = self.s["pause"]
             detail = ("Следующий ответ возможен после " + self.stamp(p["template_at"] + gap)
@@ -503,7 +506,7 @@ class Bot(Menu, Moderation, Activity):
         if (self.waiting(cid) or {}).get("marker") == "template_at":
             self.outcome("⏳ Заготовка уже в очереди. Жду разрешения Telegram.", p)
             return False
-        return self.deliver(cid, p, self.s["text"] + extra, marker="template_at")
+        return self.deliver(cid, p, self.s["text"], marker="template_at")
 
     def waiting(self, cid):
         return next((j for j in self.deferred if j["cid"]==cid
@@ -532,28 +535,14 @@ class Bot(Menu, Moderation, Activity):
                     # A failed send is already recorded and must not discard later turns.
                     continue
 
-    def notify(self, cid, p):
-        self.api.call("sendMessage", chat_id=self.owner,
-                      text=f"🚨 Срочное сообщение\n\n{p['name']} · " +
-                           ("личка бота" if cid.startswith("d") else "твой профиль") +
-                           "\n" + self.stamp(self.now()),
-                      protect_content=True, reply_markup={"inline_keyboard":[[
-                          {"text":"💬 Карточка чата", "callback_data":"p:"+cid}]]})
-        p["urgent"] = self.now()
-        self.s["alerts"].append(p["urgent"])
-
     def urgent(self, cid, p, date):
-        self.v.save()
-        try:
-            self.notify(cid,p)
-        except ApiError as ex:
-            if self.retry_later(ex, cid, "alert", date):
-                answer = "Telegram просит подождать. Повторю попытку уведомить Диму."
-            else:
-                answer = "Не смог подтвердить доставку уведомления Диме. Лучше позвони ему напрямую."
-                self.s["error"] = f"🚨 Уведомление владельцу · Telegram {ex.code} · {self.stamp(self.now())}"
+        result = self.raise_alarm(cid, date)
+        if result == "sent":
+            answer = "🔔 Отправил Диме уведомление. Буду напоминать, пока он не откликнется."
+        elif result == "waiting":
+            answer = "⏳ Уведомление в очереди. Если дело не терпит, позвони Диме напрямую."
         else:
-            answer = "🔔 Отправил Диме уведомление. Если дело не терпит, лучше позвони ему напрямую."
+            answer = "Не смог подтвердить доставку уведомления Диме. Лучше позвони ему напрямую."
         if note := self.active_note():
             self.outcome(note, p)
             return
@@ -601,6 +590,7 @@ class Bot(Menu, Moderation, Activity):
     def drain(self):
         """Apply generation results and Telegram retries only on the polling thread."""
         self.cleanup()
+        self.alarm_tick()
         self.retry_due()
         for cid, job in list(self.tasks.items()):
             if not job["future"].done() and self.now()-job["started"] < 16:
@@ -659,21 +649,16 @@ class Bot(Menu, Moderation, Activity):
             p = self.s["chats"].get(cid)
             if not p:
                 continue
-            urgent = job["kind"]=="alert" or job.get("urgent",False)
+            urgent = job.get("urgent",False)
             reason = self.blocked(cid,p,job["date"],urgent)
             if reason:
                 self.outcome(reason,p)
                 continue
             try:
-                if job["kind"]=="alert":
-                    self.notify(cid,p)
-                    self.outcome("✅ Срочное уведомление отправлено.",p)
-                else:
-                    self.deliver(cid,p,job["text"],job["generated"],urgent,
-                                 job["date"],job["attempt"],job.get("question"),job.get("marker"))
+                self.deliver(cid,p,job["text"],job["generated"],urgent,
+                             job["date"],job["attempt"],job.get("question"),job.get("marker"))
             except ApiError as ex:
-                if job["kind"]!="alert" or not self.retry_later(ex,cid,"alert",job["date"],job["attempt"]):
-                    self.outcome(f"⚠️ Повторная отправка · Telegram {ex.code}",p)
+                self.outcome(f"⚠️ Повторная отправка · Telegram {ex.code}",p)
             finally:
                 self.advance(cid,p,job["next"])
                 self.v.save()
@@ -688,6 +673,9 @@ class Bot(Menu, Moderation, Activity):
                      "Текст, правки, отметки удаления, фото, голосовые и кружки. "
                      "Если да, отправь /agree. Без согласия история выключена. "
                      "/forget — удалить данные, /privacy — условия.")
+        if not urgent and (marker in {"template_at", "ai_asked"} or not p.get("hint_at")
+                           or now-p["hint_at"] >= 3600):
+            body = with_hint(body)
         try:
             if not self.say(cid,body,True,generated):
                 return False
@@ -700,6 +688,8 @@ class Bot(Menu, Moderation, Activity):
             self.remember(cid,question,ans)
         if marker:
             p[marker] = now
+        if not urgent:
+            p["hint_at"] = now
         if ask:
             p["asked"] = now
         s["delivered"] += 1

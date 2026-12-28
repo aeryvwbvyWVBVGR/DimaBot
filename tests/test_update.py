@@ -163,7 +163,8 @@ class Controls(Scenario):
         self.tap("Только заготовка")
         self.go()
         self.msg("Сообщение без особой пометки")
-        self.assertEqual(self.api.auto()[0]["text"],"🤖 Auto-Responder\n\n"+value)
+        self.assertEqual(self.api.auto()[0]["text"],"🤖 Auto-Responder\n\n"+value+
+                         "\n\n🚨 Если ответ нужен прямо сейчас, напиши «срочно». Я сразу позову Диму.")
         self.assertFalse(self.s["alerts"])
 
     def test_all_owner_pages_and_keyboard_limits(self):

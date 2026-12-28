@@ -45,15 +45,20 @@ class Activity:
         seq, opened, _ = self.phone.read()
         if seq != self.phone_seq or (self.phone.enabled and (opened or s["phone_open"])):
             return "📱 Telegram открыт на iPhone · ответы на паузе"
+        if s["standby_until"] > self.now():
+            return "🟡 Жду твоих сообщений · пауза до " + self.stamp(s["standby_until"])
         if s["activity_until"] > self.now():
             return "✋ Ты недавно писал · пауза до " + self.stamp(s["activity_until"])
         return ""
 
     def mark_activity(self, when):
         s, now = self.s, self.now()
-        if (not s["activity_pause"] or not -20 <= now-when <= 180
-                or when < s["resume_at"] or s["online_hold"]
-                or (self.phone.enabled and s["phone_open"])):
+        if not -20 <= now-when <= 180 or when < s["resume_at"]:
+            return
+        if s["standby_until"] > now:
+            until = min(when, now) + (s["activity_pause"] or 300)
+            s["standby_until"] = max(s["standby_until"], until)
+        if not s["activity_pause"] or s["online_hold"] or (self.phone.enabled and s["phone_open"]):
             return
         until = min(when, now) + s["activity_pause"]
         if until > now:
@@ -64,6 +69,7 @@ class Activity:
         self.reset_context()
         self.s.update(online_hold=online, activity_until=0)
         if not online:
+            self.s["standby_until"] = 0
             self.s["resume_at"] = self.now()
             if self.phone.enabled:
                 self.phone.signal(False)

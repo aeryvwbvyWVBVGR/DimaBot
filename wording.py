@@ -1,8 +1,18 @@
 """Owner-facing labels and plain text sent to correspondents."""
+import re
+
 from vault import DEFAULT
 
 AUTO_LABEL = "🤖 Auto-Responder"
 AI_LABEL = "✨ AI Assistant"
+URGENT_HINT = "🚨 Если ответ нужен прямо сейчас, напиши «срочно». Я сразу позову Диму."
+
+
+def with_hint(text):
+    # Keep a custom instruction the owner has already included.
+    if re.search(r"(?i)\b(?:пиши|напиш\w*|отправ\w*|слов\w*)\s+(?:слово\s+)?[«„“\"']?срочно\b", text):
+        return text
+    return text.rstrip() + "\n\n" + URGENT_HINT
 
 KINDS = {"text": "Текст", "photo": "Фото", "voice": "Голосовое", "video_note": "Кружок"}
 PRIVACY = (

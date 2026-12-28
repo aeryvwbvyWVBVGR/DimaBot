@@ -8,7 +8,8 @@ from ai_client import AIError
 from animations import COMMANDS, LABELS
 from picker import Picker, CANCEL, valid_id
 from presence import PAUSES
-from wording import AI_LABEL, AUTO_LABEL
+from alarms import owner_name
+from wording import AI_LABEL, AUTO_LABEL, with_hint
 from local_ai import compose
 from telegram_api import ApiError
 from wording import (BREAKS, CATEGORIES, INTERVALS, KINDS, LENGTHS, MODES, PRESETS,
@@ -100,7 +101,7 @@ class Menu(Picker):
         pages = {"/animations":"animations", "/mute":"chats:0", "/unmute":"chats:0", "/add":"add", "/people":"pick",
                  "/forget":"purge", "/privacy":"privacy", "/preview":"preview",
                  "/menu":"home", "/start":"home", "/cancel":"home", "/status":"refresh",
-                 "/settings":"settings", "/help":"link", "/test":"demo", "/free":"free"}
+                 "/settings":"settings", "/alerts":"alerts", "/help":"link", "/test":"demo", "/free":"free"}
         if cmd in pages:
             return self.show(pages[cmd])
         form = self.s["form"]
@@ -156,10 +157,24 @@ class Menu(Picker):
                 or m["chat"].get("type") != "private" or m.get("business_connection_id")
                 or not m.get("message_id")):
             return
+        ack = cmd.startswith("here:")
+        if ack:
+            summary = self.acknowledge(cmd[5:])
         try:
-            self.api.call("answerCallbackQuery", callback_query_id=q["id"])
+            toast = ({"text":"Напоминания остановлены" if summary else "Эта тревога уже закрыта."}
+                     if ack else {})
+            self.api.call("answerCallbackQuery", callback_query_id=q["id"], **toast)
         except ApiError:
             pass
+        if ack:
+            if summary:
+                until = self.stamp(self.s["standby_until"])
+                self.render(m["message_id"], "✅ Ты на связи\n" + summary +
+                            "\n\nНапоминания остановлены. Жду твоих сообщений до " + until +
+                            ". Каждая твоя реплика в подключённой личке продлевает паузу. "
+                            "Остальные настройки сохраняются.",
+                            [[b("👥 Мои чаты","chats:0"), b("🟢 Пауза","presence")]] + nav())
+            return
         self.show(cmd, m["message_id"])
 
     def render(self, mid, text, rows, note=""):
@@ -218,7 +233,7 @@ class Menu(Picker):
             s["away"] = now
             s["until"] = now+s["timer"] if s["timer"] else 0
             for p in s["chats"].values():
-                p["template_at"] = 0
+                p.update(template_at=0, hint_at=0)
         return self.show("home", mid, "✅ Жду новые сообщения.")
 
     def switch(self, arg):
@@ -228,7 +243,7 @@ class Menu(Picker):
             self.cooldown = 0
             s["ai_status"] = ""
             for p in s["chats"].values():
-                p.update(template_at=0,ai_ok=0,ai_asked=0)
+                p.update(template_at=0,hint_at=0,ai_ok=0,ai_asked=0)
         s.update(mode=arg,dialogue=arg=="script")
 
     def show(self, cmd, mid=None, note=""):
@@ -261,6 +276,21 @@ class Menu(Picker):
             s["form"] = None
         if page == "pick":
             return self.open_picker(mid)
+        if page == "callon":
+            try:
+                name = owner_name(self.api, self.owner)
+            except ApiError:
+                name = ""
+            if not name:
+                return self.show("calls", mid, "Не удалось проверить твой @username. Укажи его в профиле Telegram и повтори.")
+            s.update(call_name=name, call_status="")
+            page, note = "alerts", "📞 Звонки включены со следующего срочного обращения."
+        if page == "calloff":
+            self.cancel_call()
+            s.update(call_name="", call_status="")
+            if s["alarm"]:
+                s["alarm"]["call_at"] = 0
+            page, note = "alerts", "🔕 Звонки выключены. Напоминания останутся."
         if page in {"online", "offline"}:
             self.hold_answers(page == "online")
             note = ("⏸ Бот молчит во всех чатах до /offline." if page == "online" else
@@ -347,8 +377,7 @@ class Menu(Picker):
                         p["template_at"] = 0
                     for job in self.deferred:
                         if job.get("marker") == "template_at":
-                            suffix = "\n\nЕсли важно, напиши «срочно»." if s["mode"] == "script" else ""
-                            job["text"] = s["text"] + suffix
+                            job["text"] = s["text"]
                 note = "✅ Текст сохранён." + (" Сейчас отвечает ИИ. Чтобы отправлять только этот текст, выбери «Только заготовка»." if s["mode"] in ("local","ai","ollama") else "")
             else:
                 note = "⌛ Черновик устарел. Выбери ответ ещё раз."
@@ -422,7 +451,10 @@ class Menu(Picker):
                                 else "\n🔁 Один раз в каждом чате")
             rows = [[run], [b("💬 Ответы","modes"), b("👥 Кому отвечать","audience")],
                     [b("🎬 Анимации","animations"), b("⚙️ Настройки","settings")]]
-            return (f"⚡ DimaBot 4.3\n{status}{info}\n\n{mode}\n{summary}\n\n"
+            if s["alarm"]:
+                rows = self.alarm_buttons(s["alarm"]) + rows
+                status = "🚨 Ждут ответа · /alerts\n" + status
+            return (f"⚡ DimaBot 4.4\n{status}{info}\n\n{mode}\n{summary}\n\n"
                     f"👥 {scope}\n📍 {route}" +
                     (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
         if page == "animations":
@@ -513,18 +545,16 @@ class Menu(Picker):
                     grid([b(name, f"preset:{i}") for i,name,_ in items])+nav("template"))
         if page == "review" and s["form"] and s["form"]["step"]=="review":
             form = s["form"]
-            return ("👁 Проверка  ·  2 из 2\n" + AUTO_LABEL + "\n\n"+form["value"]+
+            return ("👁 Проверка  ·  2 из 2\n" + AUTO_LABEL + "\n\n"+with_hint(form["value"])+
                     ("\n\nМожно включить заготовку после сохранения." if s["mode"] not in ("fixed","script") else ""),
                     [[b("✅ Сохранить","save:"+form["nonce"]),b("✍️ Изменить","type")]]+nav("template"))
         if page == "preview":
             extra = ""
-            if s["mode"]=="script":
-                extra = "\n\nЕсли важно, напиши «срочно»."
             if s["mode"]=="ai":
                 extra = "\n\n" + INVITE
             if s["history"]:
                 extra += "\n\nℹ️ Без согласия на историю добавится приглашение /agree."
-            return ("👁 Пример заготовки\n" + AUTO_LABEL + "\n\n"+s["text"]+extra,nav("template"))
+            return ("👁 Пример заготовки\n" + AUTO_LABEL + "\n\n"+with_hint(s["text"]+extra),nav("template"))
         if page == "modes":
             rows = options({k:MODES[k] for k in ("local","script","fixed")},s["mode"],"mode",1)
             rows.extend([[b("⚡ Короткие ответы","template")],
@@ -572,6 +602,30 @@ class Menu(Picker):
             return ("🧮 Лимит Яндекса\nОбщий для всех чатов. Считаются попытки, включая проверку. "
                     "После лимита работает локальный ИИ. Сброс в полночь по Уфе.",
                     options({n:str(n) for n in (10,25,50,100,200)},s["daily"],"budget")+nav("cloud"))
+        if page == "alerts":
+            a = s["alarm"]
+            state = ("🔴 Ждут ответа\n" + self.alarm_summary(a)) if a else "🟢 Сейчас срочных обращений нет."
+            rows = self.alarm_buttons(a) if a else []
+            call = "Включён для @"+s["call_name"] if s["call_name"] else "Выключен"
+            return ("🚨 Срочные сообщения\n" + state +
+                    "\n\n🔔 Если собеседник напишет «срочно», сразу пришлю тебе уведомление. "
+                    "Повторю через 15, 30 и 60 секунд от начала, затем каждую минуту. "
+                    "С пятой минуты — раз в 5 минут.\n\n"
+                    "✅ Я тут — остановлю напоминания по всем текущим чатам. "
+                    f"Дальше жду твоих сообщений {int((s['activity_pause'] or 300)/60)} мин. "
+                    "Твои реплики продлевают паузу.\n\n📞 Звонок · "+call+"\n"+s["call_status"],
+                    rows + [[b("📞 Настроить звонок","calls")]] + nav("settings"))
+        if page == "calls":
+            action = b("🔕 Выключить звонки","calloff") if s["call_name"] else b("📞 Разрешить звонки мне","callon")
+            return ("📞 Звонок через CallMeBot\nЕсли за 30 секунд ты не нажмёшь «Я тут», "
+                    "попрошу сервис позвонить тебе в Telegram. Один звонок на серию, максимум один за 10 минут.\n\n"
+                    "1. Задай @username в Telegram.\n"
+                    "2. Открой @CallMeBot_txtbot и отправь /start. Разреши звонки.\n"
+                    "3. Вернись и нажми кнопку ниже.\n\n"
+                    "Сторонний сервис получит твой @username и общую фразу о срочном сообщении. "
+                    "Текст переписки и имя собеседника остаются здесь. На iPhone голос может не проиграться. "
+                    "Уже запрошенный звонок отменить нельзя.",
+                    [[action]] + nav("alerts"))
         if page == "presence":
             state = self.active_note() or "Общей паузы нет"
             phone = "Готов к подключению" if self.phone.enabled else "Не настроен"
@@ -603,7 +657,7 @@ class Menu(Picker):
                     f"🔁 Заготовка · {INTERVALS[s['pause']]}\n✋ После твоего ответа · {BREAKS[s['manual']]}\n"
                     f"🗓 {schedule} · Уфа\n⏲ Таймер · {TIMERS[s['timer']]}\n📚 История · {yn(s['history'])}"
                     "\n\nНажми на настройку, чтобы увидеть, как она работает.",
-                    [[b("🟢 Когда я онлайн","presence")],
+                    [[b("🚨 Срочно","alerts"), b("🟢 Когда я онлайн","presence")],
                      [b("🔁 Повторы","limits"), b("✋ Пауза","manuals")],
                      [b("🗓 Расписание","schedule"), b("🟢 Без пауз","continuous")],
                      [b("📚 История","history:0"), b("🔐 Данные","privacy")],

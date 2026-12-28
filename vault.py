@@ -16,6 +16,7 @@ def initial():
     return dict(away=0, scope="selected", text=DEFAULT, pause=3600, dialogue=False,
                 activity_pause=300, activity_until=0, online_hold=False, resume_at=0,
                 phone_open=False, phone_at=0,
+                alarm=None, standby_until=0, call_name="", call_after=0, call_status="",
                 version=4, mode="local", route="profile", manual=3600, schedule="", timer=0,
                 until=0, style="friendly", length="normal", daily=50, used=0, budget_day="",
                 outcome="", at=0, received=0, delivered=0, error="", ai_status="",

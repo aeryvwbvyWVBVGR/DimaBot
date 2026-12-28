@@ -138,12 +138,12 @@ class Mobile(Scenario):
 
     def test_home_and_all_sections(self):
         self.cmd("/start")
-        self.assertIn("4.3", self.api.last()["text"])
+        self.assertIn("4.4", self.api.last()["text"])
         self.assertEqual([b["callback_data"] for b in self.buttons()],
                          ["away", "modes", "audience", "animations", "settings"])
         self.assertEqual(len(self.api.last()["reply_markup"]["inline_keyboard"]), 3)
         self.bot.chat(str(PEER), "💚"*40)
-        pages = ("home animations animations:2 presence iphone audience routes modes ai demo settings template limits manuals "
+        pages = ("home animations animations:2 presence iphone alerts calls audience routes modes ai demo settings template limits manuals "
                  "schedule status chats:0 history:0 privacy cloud budgets hours type add preview sizes tones "
                  "purge link continuous").split()
         destinations = set()
