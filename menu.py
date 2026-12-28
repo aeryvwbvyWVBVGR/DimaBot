@@ -250,8 +250,6 @@ class Menu:
         if page == "probe":
             if not self.ai.ready:
                 note = "🔑 Ключ или ID каталога не заданы."
-            elif s["used"] >= s["daily"]:
-                note = "⏳ Лимит ИИ исчерпан."
             else:
                 s["used"] += 1
                 self.v.save()
@@ -386,8 +384,8 @@ class Menu:
                       [b("⚡ Короткие ответы","template")],[run]]+nav())
         if page == "ai":
             status = "🔑 Ключ и каталог заданы" if self.ai.ready else "🔑 В BotHost добавь YANDEX_API_KEY и YANDEX_FOLDER_ID."
-            return (f"🧠 ИИ-собеседник\n{status}\nСегодня · {s['used']} из {s['daily']} запросов\n"
-                    f"{s['ai_status']}\n\nЯндекс AI Studio получает текст после согласия собеседника через /ai. "
+            return (f"🧠 ИИ-собеседник\n{status}\nЗапросов сегодня · {s['used']} (без суточной квоты)\n"
+                    f"{s['ai_status']}\n\nИИ получает текст после согласия собеседника через /ai. "
                     "До этого отправляю заготовку и приглашение. Отказ — /noai. "
                     "В памяти только три пары реплик на чат, до 20 минут бездействия.\n\n"
                     "💳 Запросы могут быть платными. Проверка отправит один выдуманный вопрос. "
@@ -395,7 +393,7 @@ class Menu:
                     [[b("✅ ИИ выбран" if s["mode"]=="ai" else "🧠 Выбрать режим ИИ","mode:ai")],
                      [b("🧪 Проверить ИИ","probe")],
                      [b("🎭 "+STYLES[s["style"]],"tones"),b("📏 "+LENGTHS[s["length"]],"sizes")],
-                     [b("🧮 Лимит в день","budgets"),b("💬 Запасной текст","template")]]+nav("modes"))
+                     [b("💬 Запасной текст","template")]]+nav("modes"))
         if page == "tones":
             return ("🎭 Тон ИИ\nДружелюбно — на ты и с эмодзи. По делу — на вы и без эмодзи. "
                     "По-свойски — легко и с юмором.", options(STYLES,s["style"],"tone",1)+nav("ai"))
