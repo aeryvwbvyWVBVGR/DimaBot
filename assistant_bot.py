@@ -55,9 +55,16 @@ class Bot(Menu, Moderation, Activity, Alarms):
         self.phone = Phone(clock)
         self.phone_seq = 0
         self.call_job = None
+        if self.s["call_status"].startswith("📞 Запрос передан CallMeBot."):
+            self.s["call_status"] = "ℹ️ Прошлая версия не проверяла результат звонка. Для проверки открой /calltest."
+        if self.s["call_status"] == "📞 Запрашиваю звонок…":
+            self.s["call_status"] = "⚠️ Бот перезапустился во время запроса. Дозвон неизвестен."
+        if self.s["test_status"] == "Проверка начата.":
+            self.s["test_status"] = "Бот перезапустился. Результат проверки неизвестен."
         self.secretary = secretary
         self.ai = ai if ai is not None else Yandex()
-        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="generation")
+        # Up to three model requests plus one owner call.
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="assistant")
         self.ollama = Ollama()
         self.fx = Animator(api)
         self.deferred = []

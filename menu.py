@@ -8,7 +8,7 @@ from ai_client import AIError
 from animations import COMMANDS, LABELS
 from picker import Picker, CANCEL, valid_id
 from presence import PAUSES
-from alarms import owner_name
+from callmebot import owner_name
 from wording import AI_LABEL, AUTO_LABEL, with_hint
 from local_ai import compose
 from telegram_api import ApiError
@@ -101,7 +101,8 @@ class Menu(Picker):
         pages = {"/animations":"animations", "/mute":"chats:0", "/unmute":"chats:0", "/add":"add", "/people":"pick",
                  "/forget":"purge", "/privacy":"privacy", "/preview":"preview",
                  "/menu":"home", "/start":"home", "/cancel":"home", "/status":"refresh",
-                 "/settings":"settings", "/alerts":"alerts", "/help":"link", "/test":"demo", "/free":"free"}
+                 "/settings":"settings", "/alerts":"alerts", "/calltest":"calltest",
+                 "/help":"link", "/test":"demo", "/free":"free"}
         if cmd in pages:
             return self.show(pages[cmd])
         form = self.s["form"]
@@ -262,6 +263,16 @@ class Menu(Picker):
             return self.apply_picker(bits, mid)
         if page == "save" and s["form"] and arg != s["form"].get("nonce"):
             return
+        if page == "dial":
+            form = s["form"] or {}
+            if (not mid or form.get("step") != "calltest" or form["until"] <= now
+                    or form["nonce"] != arg or form["owner_name"] != s["call_name"]):
+                return self.show("alerts", mid, "⌛ Проверка уже завершена или устарела. Для новой открой /calltest.")
+            s["form"] = None
+            if reason := self.test_block():
+                return self.show("alerts", mid, reason)
+            self.start_call(test=True)
+            return self.show("alerts", mid, "🧪 Проверяю звонок. Пришлю результат отдельным сообщением.")
         if s.get("picker_open"):
             mid = self.hide_picker() or mid
         self.sandbox.clear()
@@ -283,11 +294,11 @@ class Menu(Picker):
                 name = ""
             if not name:
                 return self.show("calls", mid, "Не удалось проверить твой @username. Укажи его в профиле Telegram и повтори.")
-            s.update(call_name=name, call_status="")
+            s.update(call_name=name.casefold(), call_status="")
             page, note = "alerts", "📞 Звонки включены со следующего срочного обращения."
         if page == "calloff":
             self.cancel_call()
-            s.update(call_name="", call_status="")
+            s.update(call_name="", call_status="", test_status="")
             if s["alarm"]:
                 s["alarm"]["call_at"] = 0
             page, note = "alerts", "🔕 Звонки выключены. Напоминания останутся."
@@ -454,7 +465,7 @@ class Menu(Picker):
             if s["alarm"]:
                 rows = self.alarm_buttons(s["alarm"]) + rows
                 status = "🚨 Ждут ответа · /alerts\n" + status
-            return (f"⚡ DimaBot 4.4\n{status}{info}\n\n{mode}\n{summary}\n\n"
+            return (f"⚡ DimaBot 4.4.1\n{status}{info}\n\n{mode}\n{summary}\n\n"
                     f"👥 {scope}\n📍 {route}" +
                     (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
         if page == "animations":
@@ -607,21 +618,39 @@ class Menu(Picker):
             state = ("🔴 Ждут ответа\n" + self.alarm_summary(a)) if a else "🟢 Сейчас срочных обращений нет."
             rows = self.alarm_buttons(a) if a else []
             call = "Включён для @"+s["call_name"] if s["call_name"] else "Выключен"
-            return ("🚨 Срочные сообщения\n" + state +
+            if s["call_name"]:
+                call += "\n"+self.call_info()
+                if s["test_status"]:
+                    call += "\n🧪 Последняя проверка · "+s["test_status"]
+                rows.append([b("🧪 Проверить звонок","calltest")])
+            return ("🚨 Срочные сообщения\n" + state + "\n\n📞 Звонок · "+call.rstrip() +
                     "\n\n🔔 Если собеседник напишет «срочно», сразу пришлю тебе уведомление. "
                     "Повторю через 15, 30 и 60 секунд от начала, затем каждую минуту. "
                     "С пятой минуты — раз в 5 минут.\n\n"
                     "✅ Я тут — остановлю напоминания по всем текущим чатам. "
                     f"Дальше жду твоих сообщений {int((s['activity_pause'] or 300)/60)} мин. "
-                    "Твои реплики продлевают паузу.\n\n📞 Звонок · "+call+"\n"+s["call_status"],
-                    rows + [[b("📞 Настроить звонок","calls")]] + nav("settings"))
+                    "Твои реплики продлевают паузу.",
+                    rows + [[b("📞 Настроить звонок","calls")], [b("🔄 Обновить статус","alerts")]] + nav("settings"))
+        if page == "calltest":
+            if reason := self.test_block():
+                return ("🧪 Проверка звонка\n"+reason,
+                        [[b("📞 Настроить звонок","calls")]] + nav("alerts"))
+            nonce = token_hex(8)
+            s["form"] = dict(step="calltest", nonce=nonce, until=now+120, owner_name=s["call_name"])
+            return ("🧪 Проверка звонка\nПо нажатию CallMeBot получит твой @username и фразу «This is a test call». "
+                    "Это один настоящий вызов в Telegram на @"+s["call_name"]+".\n\n"
+                    "Проверка не запускает тревогу. Результат пришлю сюда. "
+                    "Если линия занята, дождись звонка из очереди.",
+                    [[b("📲 Позвонить мне сейчас","dial:"+nonce)]]+nav("alerts"))
         if page == "calls":
             action = b("🔕 Выключить звонки","calloff") if s["call_name"] else b("📞 Разрешить звонки мне","callon")
             return ("📞 Звонок через CallMeBot\nЕсли за 30 секунд ты не нажмёшь «Я тут», "
                     "попрошу сервис позвонить тебе в Telegram. Один звонок на серию, максимум один за 10 минут.\n\n"
                     "1. Задай @username в Telegram.\n"
-                    "2. Открой @CallMeBot_txtbot и отправь /start. Разреши звонки.\n"
-                    "3. Вернись и нажми кнопку ниже.\n\n"
+                    "2. Открой @CallMeBot_txtbot и отправь /start. Отдельный API-ключ не нужен.\n"
+                    "3. Включи звонки ниже. Проверить можно командой /calltest.\n\n"
+                    "Если звонка нет, проверь «Конфиденциальность → Звонки». "
+                    "Для исключения используй аккаунт из строки Using bot на странице проверки.\n\n"
                     "Сторонний сервис получит твой @username и общую фразу о срочном сообщении. "
                     "Текст переписки и имя собеседника остаются здесь. На iPhone голос может не проиграться. "
                     "Уже запрошенный звонок отменить нельзя.",

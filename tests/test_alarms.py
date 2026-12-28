@@ -4,7 +4,7 @@ from threading import Event
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from alarms import call_owner
+from callmebot import call_owner
 from main import poll
 from telegram_api import ApiError
 from test_bot import Scenario, OWNER, PEER, private, user
@@ -227,7 +227,7 @@ class Alarms(Scenario):
 
     def test_calls_are_off_by_default(self):
         self.msg("срочно")
-        with patch("alarms.request.build_opener") as network:
+        with patch("callmebot.request.build_opener") as network:
             self.tick(30)
             network.assert_not_called()
             self.assertIsNone(self.bot.call_job)
@@ -247,9 +247,10 @@ class Alarms(Scenario):
 
     def test_call_request_is_private_opt_in_and_once_across_restart(self):
         self.enable_calls()
-        with patch("alarms.request.build_opener") as mock:
+        with patch("callmebot.request.build_opener") as mock:
             send = mock.return_value.open
             send.return_value.__enter__.return_value.status = 200
+            send.return_value.__enter__.return_value.read.return_value = b"Call queued"
             self.msg("срочно, закрытый вопрос")
             self.tick(29)
             send.assert_not_called()
@@ -266,14 +267,14 @@ class Alarms(Scenario):
             target = urlsplit(send.call_args.args[0])
             self.assertEqual((target.scheme, target.netloc), ("https", "api.callmebot.com"))
             params = parse_qs(target.query)
-            self.assertEqual(params["user"], ["@owner_test"])
+            self.assertEqual(params["user"], ["@Owner_Test"])  # Same spelling as the verified account.
             self.assertNotIn("закрытый", str(params))
             self.assertNotIn(str(PEER), str(params))
             self.assertNotIn("Тестовый пользователь", str(params))
 
     def test_changed_name_cancelled_job_and_early_ack_never_call(self):
         self.enable_calls()
-        with patch("alarms.request.build_opener") as network:
+        with patch("callmebot.request.build_opener") as network:
             self.msg("срочно")
             self.cb(self.button())
             self.tick(31)
@@ -281,7 +282,7 @@ class Alarms(Scenario):
             stopped.set()
             call_owner(self.api, OWNER, "owner_test", stopped)
             result = call_owner(self.api, OWNER, "anotherperson", Event())
-            self.assertIn("изменилось", result)
+            self.assertIn("изменилось", result.message)
             self.msg("срочно", mid=2)
             self.cb("calloff")
             self.tick(40)

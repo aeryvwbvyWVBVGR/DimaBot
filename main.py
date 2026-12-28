@@ -33,6 +33,7 @@ def configure_menu(api, owner):
                 ("test","Попробовать бесплатный ИИ"), ("free","Выбрать и включить бесплатный ИИ"),
                 ("status","Проверить подключение и причины пропусков"),
                 ("alerts","Срочные сообщения, напоминания и звонки"),
+                ("calltest","Проверить звонок CallMeBot с подтверждением"),
                 ("animations","Посмотреть анимации"), ("stopfx","Остановить предпросмотр"),
                 ("presence","Пауза, когда я онлайн"), ("online","Я на связи · приостановить ответы"),
                 ("offline","Снять общую паузу"), ("settings","Открыть настройки"),
@@ -81,7 +82,7 @@ def poll(bot, stopping, sleep=time.sleep):
             except (ValueError, KeyError, TypeError, IndexError, AttributeError) as ex:
                 # A malformed update must not block other chats. No user payload in logs.
                 print("Пропущено обновление:", type(ex).__name__, flush=True)
-        if not stopping() and (bot.tasks or bot.deferred or bot.s["alarm"]):
+        if not stopping() and (bot.tasks or bot.deferred or bot.call_job or bot.s["alarm"]):
             try:
                 bot.drain()
             except ApiError as ex:
