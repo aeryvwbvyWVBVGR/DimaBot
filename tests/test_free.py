@@ -24,14 +24,15 @@ class Free(Scenario):
         self.go()
         start = self.api.t
         steps = [(0,"а"),(3,"срочно"),(10,"есть номер?"),(60,"привет"),
-                 (240,"а"),(300,"п"),(302,"как дела?"),(305,"срочно")]
+                 (240,"а"),(300,"п"),(302,"как дела?"),(305,"срочно"),(605,"привет")]
         for n,(delay,text) in enumerate(steps,1):
             self.api.t = start+delay
             self.msg(text,mid=n)
             self.assertEqual(len(self.api.auto()),n)
         replies = [m["text"] for m in self.api.auto()]
-        for i in [0,5]:
+        for i in [0,8]:
             self.assertIn("Если важно",replies[i])
+        self.assertIn("AI Assistant", replies[5])  # Still talking after 5 min, no repeated greeting.
         for i in [1,7]:
             self.assertIn("Отправил Диме уведомление",replies[i])
         self.assertIn("Telegram",replies[2])

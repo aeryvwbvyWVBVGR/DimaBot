@@ -98,7 +98,7 @@ class Telegram:
         finally:
             conn.close()
 
-    def call(self, method, **params):
+    def call(self, method, *, _allow=None, **params):
         # Space bursts to a single destination instead of dropping messages.
         if method == "sendMessage":
             dest = (params.get("business_connection_id"), params["chat_id"])
@@ -106,6 +106,8 @@ class Telegram:
             delay = 1.02 - (now-self._last_send.get(dest, -2))
             if delay > 0:
                 time.sleep(delay)
+            if _allow is not None and not _allow():
+                return False
             self._last_send = {k:v for k,v in self._last_send.items() if now-v < 2}
             self._last_send[dest] = time.monotonic()
         return self._send(method, json.dumps(params, ensure_ascii=False).encode(),

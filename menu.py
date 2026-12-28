@@ -7,6 +7,7 @@ from secrets import token_hex
 from ai_client import AIError
 from animations import COMMANDS, LABELS
 from picker import Picker, CANCEL, valid_id
+from presence import PAUSES
 from wording import AI_LABEL, AUTO_LABEL
 from local_ai import compose
 from telegram_api import ApiError
@@ -73,6 +74,11 @@ class Menu(Picker):
         if "users_shared" in m:
             return self.shared_users(m)
         text = m.get("text", "").strip()
+        if text.lower() in {"/online", "/offline", "/presence"}:
+            if (not any(m.get(k) for k in ("forward_origin", "external_reply", "via_bot", "edit_date"))
+                    and -20 <= self.now()-m.get("date", 0) <= 180):
+                return self.show(text.lower()[1:])
+            return
         if text == CANCEL and self.s.get("picker_open"):
             return self.show("audience", note="Изменений нет.")
         if text.lower() in COMMANDS:
@@ -212,7 +218,7 @@ class Menu(Picker):
             s["away"] = now
             s["until"] = now+s["timer"] if s["timer"] else 0
             for p in s["chats"].values():
-                p.update(sent=0, intent="", greeted=0)
+                p["template_at"] = 0
         return self.show("home", mid, "✅ Жду новые сообщения.")
 
     def switch(self, arg):
@@ -222,7 +228,7 @@ class Menu(Picker):
             self.cooldown = 0
             s["ai_status"] = ""
             for p in s["chats"].values():
-                p.update(sent=0,intent="",greeted=0,ai_ok=0,ai_asked=0)
+                p.update(template_at=0,ai_ok=0,ai_asked=0)
         s.update(mode=arg,dialogue=arg=="script")
 
     def show(self, cmd, mid=None, note=""):
@@ -255,6 +261,15 @@ class Menu(Picker):
             s["form"] = None
         if page == "pick":
             return self.open_picker(mid)
+        if page in {"online", "offline"}:
+            self.hold_answers(page == "online")
+            note = ("⏸ Бот молчит во всех чатах до /offline." if page == "online" else
+                    "✅ Общая пауза снята. Выключатель, расписание и личные паузы сохранены.")
+            page = "presence"
+        if page == "activity" and arg.isdecimal() and int(arg) in PAUSES:
+            s["activity_pause"] = int(arg)
+            s["activity_until"] = min(s["activity_until"], now+int(arg)) if int(arg) else 0
+            page, note = "presence", "✅ Интервал после твоих сообщений сохранён."
         if page == "refresh":
             note, page = self.refresh(), "status"
         if page == "away":
@@ -304,11 +319,11 @@ class Menu(Picker):
         if page == "pause":
             page = "limits"
         if page == "continuous":
-            return self.render(mid,"🟢 Без пауз и расписания?\nВыключу таймер, расписание, паузы после твоего ответа и интервал повторов. "
-                               "Бот сможет отвечать, даже когда ты сам пишешь. Список получателей останется прежним.",
+            return self.render(mid,"🟢 Без пауз и расписания?\nВыключу таймер, расписание и паузы после твоих сообщений. "
+                               "Защита от повторов, ручная пауза /online и сигнал iPhone сохранятся.",
                                [[b("Да, снять паузы","continuous_ok")]]+nav("settings"))
         if page == "continuous_ok":
-            s.update(manual=0,pause=0,timer=0,until=0,schedule="")
+            s.update(manual=0,timer=0,until=0,schedule="",activity_pause=0,activity_until=0)
             for peer in s["chats"].values():
                 peer.update(snooze=0)
             return self.show("home",mid,"✅ Паузы сняты. Настройки получателей сохранены.")
@@ -326,10 +341,15 @@ class Menu(Picker):
             form = s["form"]
             if (form and form["step"] == "review" and form["until"] > now
                     and arg == form["nonce"]):
-                s["text"] = form["value"]
+                if s["text"] != form["value"]:
+                    s["text"] = form["value"]
+                    for p in s["chats"].values():
+                        p["template_at"] = 0
+                    for job in self.deferred:
+                        if job.get("marker") == "template_at":
+                            suffix = "\n\nЕсли важно, напиши «срочно»." if s["mode"] == "script" else ""
+                            job["text"] = s["text"] + suffix
                 note = "✅ Текст сохранён." + (" Сейчас отвечает ИИ. Чтобы отправлять только этот текст, выбери «Только заготовка»." if s["mode"] in ("local","ai","ollama") else "")
-                for p in s["chats"].values():
-                    p.update(sent=0, intent="", greeted=0)
             else:
                 note = "⌛ Черновик устарел. Выбери ответ ещё раз."
             s["form"] = None
@@ -367,6 +387,8 @@ class Menu(Picker):
         s = self.s
         if not s["away"]:
             return "⏸ Автоответы выключены"
+        if note := self.active_note():
+            return note
         if not self.scheduled():
             return "🕓 Жду начала расписания"
         if s["scope"]=="selected" and not self.audience_count():
@@ -396,10 +418,11 @@ class Menu(Picker):
             else:
                 summary = "✉️ "+s["text"][:110]+("…" if len(s["text"])>110 else "")
                 if s["mode"]=="fixed":
-                    summary += "\n🔁 Повтор · "+INTERVALS[s["pause"]]
+                    summary += ("\n🔁 После тишины · "+INTERVALS[s["pause"]] if s["pause"]
+                                else "\n🔁 Один раз в каждом чате")
             rows = [[run], [b("💬 Ответы","modes"), b("👥 Кому отвечать","audience")],
                     [b("🎬 Анимации","animations"), b("⚙️ Настройки","settings")]]
-            return (f"⚡ DimaBot 4.2\n{status}{info}\n\n{mode}\n{summary}\n\n"
+            return (f"⚡ DimaBot 4.3\n{status}{info}\n\n{mode}\n{summary}\n\n"
                     f"👥 {scope}\n📍 {route}" +
                     (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
         if page == "animations":
@@ -410,7 +433,7 @@ class Menu(Picker):
             turn = b("‹ Первые 7", "animations") if second else b("Ещё 7 ›", "animations:2")
             return (f"🎬 Анимации · {2 if second else 1}/2\n"
                     "Нажми для просмотра здесь. Для друга отправь команду в его личный чат.\n\n"
-                    +guide+"\n\nКаждый узор вырастает из одного эмодзи. "
+                    +guide+"\n\nТолько /gogo начинается с одного сердца. Остальные сразу открываются на 9×9 и сворачиваются в один эмодзи. "
                     "Остановить в этом чате — /stopfx.",
                     choices+[[b("⏹ Стоп","fx:stopfx"), turn]]+nav())
         if page == "picked" and s["form"] and s["form"]["step"] == "picked":
@@ -509,7 +532,7 @@ class Menu(Picker):
             return ("💬 Как отвечать\nСейчас · "+mode+"\n\n"
                     "🧠 Бесплатный ИИ — общается с первого сообщения. Без ключа и команд.\n\n"
                     "🔔 Текст, затем ИИ — сначала твоя фраза, дальше беседа.\n\n"
-                    "✉️ Только заготовка — один и тот же текст с выбранным интервалом.\n\n"
+                    "✉️ Только заготовка — одна фраза на весь разговор. Повтор после тишины.\n\n"
                     "🚨 «Срочно» работает в каждом режиме. Выбор сохраняется сразу.",rows+nav())
         if page == "demo":
             self.demo_until = now+600
@@ -549,22 +572,53 @@ class Menu(Picker):
             return ("🧮 Лимит Яндекса\nОбщий для всех чатов. Считаются попытки, включая проверку. "
                     "После лимита работает локальный ИИ. Сброс в полночь по Уфе.",
                     options({n:str(n) for n in (10,25,50,100,200)},s["daily"],"budget")+nav("cloud"))
+        if page == "presence":
+            state = self.active_note() or "Общей паузы нет"
+            phone = "Готов к подключению" if self.phone.enabled else "Не настроен"
+            if self.phone.enabled and s["phone_at"]:
+                phone = ("Открыт" if s["phone_open"] else "Закрыт") + " · " + self.stamp(s["phone_at"])
+            action = b("▶️ Снять общую паузу", "offline") if self.active_note() else b("⏸ Я на связи", "online")
+            return (f"🟢 Когда я онлайн\n{state}\n{status if status != state else ''}\n\n"
+                    f"✋ После твоего сообщения · {PAUSES[s['activity_pause']]}\n"
+                    "Когда ты пишешь в подключённой личке, бот молчит во всех чатах. "
+                    "Старые ответы из очереди отменяются. «Срочно» передам только тебе.\n\n"
+                    f"📱 iPhone · {phone}\nTelegram не передаёт боту статус «В сети». "
+                    "Чтобы поставить паузу при открытии приложения, подключи «Команды».\n\n"
+                    "Вручную · /online до команды /offline.",
+                    [[action]] + options(PAUSES, s["activity_pause"], "activity") +
+                    [[b("📱 Подключить iPhone", "iphone")]] + nav("settings"))
+        if page == "iphone":
+            return ("📱 Сигнал с iPhone\n"
+                    "1. В BotHost включи домен. Задай DIMA_PRESENCE_KEY — отдельный случайный ключ "
+                    "из 32–128 латинских букв и цифр. Обнови бота. Не используй токен бота.\n\n"
+                    "2. На iPhone открой «Команды» → «Автоматизация» → «Приложение» → Telegram. "
+                    "Выбери «Открыто» и «Запускать немедленно».\n\n"
+                    "3. Добавь «Получить содержимое URL». Адрес https://твой-домен/online, метод POST. "
+                    "В заголовках добавь X-Presence-Key со значением из BotHost.\n\n"
+                    "4. Повтори для «Закрыто» с путём /offline. Открой /presence для проверки. "
+                    "Если телефон не передал закрытие, отправь боту /offline.",
+                    nav("presence"))
         if page == "settings":
             return (f"⚙️ Настройки\n{mode}\n📍 {route}\n\n"
                     f"🔁 Заготовка · {INTERVALS[s['pause']]}\n✋ После твоего ответа · {BREAKS[s['manual']]}\n"
                     f"🗓 {schedule} · Уфа\n⏲ Таймер · {TIMERS[s['timer']]}\n📚 История · {yn(s['history'])}"
                     "\n\nНажми на настройку, чтобы увидеть, как она работает.",
-                    [[b("🔁 Повторы","limits"), b("✋ Пауза","manuals")],
+                    [[b("🟢 Когда я онлайн","presence")],
+                     [b("🔁 Повторы","limits"), b("✋ Пауза","manuals")],
                      [b("🗓 Расписание","schedule"), b("🟢 Без пауз","continuous")],
                      [b("📚 История","history:0"), b("🔐 Данные","privacy")],
                      [b("🔌 Профиль","link"), b("🩺 Диагностика","refresh")]]+nav())
         if page == "limits":
-            return ("🔁 Повтор заготовки\nКак часто отправлять один и тот же текст в одном чате. "
-                    "Не влияет на ИИ и «срочно». В режиме «Текст, затем ИИ» это срок до нового приветствия. "
-                    "«Каждый раз» в этом режиме оставляет одно приветствие до следующего включения.",options(INTERVALS,s["pause"],"interval")+nav("settings"))
+            return ("🔁 Когда снова отправить заготовку?\n\n"
+                    "На «Привет» отвечу один раз. На «Ты где?» следом промолчу. "
+                    "Выбери, сколько тишины нужно после последней реплики. У каждого чата свой отсчёт.\n\n"
+                    "☝️ Один раз — до нового включения или смены текста.\n"
+                    "🔔 В режиме «Текст, затем ИИ» правило действует на приветствие. "
+                    "Дальше отвечает ИИ. «Срочно» проходит сразу.",
+                    options(INTERVALS,s["pause"],"interval")+nav("settings"))
         if page == "manuals":
             return ("✋ Когда ты ответил сам\nБот отступит в этом диалоге, чтобы не перебивать. "
-                    "Пауза только для личного профиля. Снять её можно и в карточке человека. «Срочно» проходит без паузы.",
+                    "Действует в этом чате отдельно от общей паузы «Когда я онлайн». «Срочно» обходит только личную паузу.",
                     options(BREAKS,s["manual"],"manual")+nav("settings"))
         if page == "schedule":
             return (f"🗓 Расписание и таймер\nКаждый день · {schedule} · Уфа\n"
@@ -651,7 +705,7 @@ class Menu(Picker):
                     self.reset_context(cid)
                     p.update(allow=False, mute=True)
                 if page == "resume":
-                    p.update(snooze=0, sent=0, intent="")
+                    p.update(snooze=0, template_at=0)
                     note = "✅ Пауза снята."
                 allowed = p["allow"] or s["scope"]=="all"
                 state = ("🔕 Отказ собеседника" if p.get("optout") else
@@ -680,7 +734,7 @@ class Menu(Picker):
                         rows.append([b("🔇 Автоудаление · /mute", "filterask:"+cid)])
                 if p["snooze"] > now:
                     text += "\n✋ Пауза до " + self.stamp(p["snooze"])
-                if p["snooze"] > now or (s["mode"]=="fixed" and p["sent"] and p["sent"]+s["pause"] > now):
+                if p["snooze"] > now or self.template_active(p):
                     rows.append([b("▶️ Снять паузу", "resume:"+cid)])
                 rows += [[b("📚 История", "h:"+cid+":0"), b("🧹 Очистить", "confirm:"+cid)],
                          [b("👥 Кому отвечать","audience")]] + nav("chats:0")

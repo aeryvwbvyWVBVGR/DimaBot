@@ -10,6 +10,7 @@ from cryptography.fernet import InvalidToken, Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from assistant_bot import Bot
+from presence import phone_service
 from telegram_api import Telegram, ApiError, UPDATES
 from vault import Vault, DAY
 
@@ -32,7 +33,8 @@ def configure_menu(api, owner):
                 ("test","Попробовать бесплатный ИИ"), ("free","Выбрать и включить бесплатный ИИ"),
                 ("status","Проверить подключение и причины пропусков"),
                 ("animations","Посмотреть анимации"), ("stopfx","Остановить предпросмотр"),
-                ("settings","Открыть настройки"),
+                ("presence","Пауза, когда я онлайн"), ("online","Я на связи · приостановить ответы"),
+                ("offline","Снять общую паузу"), ("settings","Открыть настройки"),
                 ("preview","Посмотреть пример ответа"), ("privacy","Как работают данные"),
                 ("forget","Удалить историю после подтверждения")]
     api.call("setMyCommands", scope={"type":"chat", "chat_id":owner},
@@ -60,6 +62,9 @@ def poll(bot, stopping, sleep=time.sleep):
             wait = min(wait*2, 60)
             continue
         wait = 1
+        if bot.phone.read()[0] != bot.phone_seq:
+            bot.sync_phone()
+            bot.v.save()
         for update in batch:
             if stopping():
                 break
@@ -189,8 +194,11 @@ def main():
             print("Меню команд не обновилось. Используй /start. Код", ex.code, flush=True)
         print("DimaBot запущен. Для управления открой /start.", flush=True)
         try:
-            return poll(bot, lambda: done)
+            with phone_service(bot.phone):
+                return poll(bot, lambda: done)
         finally:
+            bot.sync_phone()
+            bot.v.save()
             bot.fx.close()
             bot.reset_context()
             bot.pool.shutdown(wait=False, cancel_futures=True)

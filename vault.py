@@ -14,7 +14,9 @@ DEFAULT = "Я сейчас отошёл. Напиши, пожалуйста, ч�
 
 def initial():
     return dict(away=0, scope="selected", text=DEFAULT, pause=3600, dialogue=False,
-                version=3, mode="local", route="profile", manual=3600, schedule="", timer=0,
+                activity_pause=300, activity_until=0, online_hold=False, resume_at=0,
+                phone_open=False, phone_at=0,
+                version=4, mode="local", route="profile", manual=3600, schedule="", timer=0,
                 until=0, style="friendly", length="normal", daily=50, used=0, budget_day="",
                 outcome="", at=0, received=0, delivered=0, error="", ai_status="",
                 history=False, conn="", reply=False, chats={}, events=[], offset=0,
@@ -56,6 +58,18 @@ class Vault:
             if "mode" not in state:
                 self.s["mode"] = "script" if state.get("dialogue") else "fixed"
                 self.s["form"] = None
+            if state.get("version", 2) < 4:
+                # "Every time" used to be enabled even by the general 24/7 switch.
+                # In script mode zero already meant a single greeting.
+                mode = self.s["mode"]
+                if mode != "script" and not self.s["pause"]:
+                    self.s["pause"] = 3600
+                for peer in self.s["chats"].values():
+                    if mode == "fixed" or peer.get("ai_declined"):
+                        peer["template_at"] = peer.get("sent", 0)
+                    elif mode == "script":
+                        peer["template_at"] = peer.get("greeted", 0)
+                self.s["version"] = 4
         else:
             self.s = initial()
         self.gc = True

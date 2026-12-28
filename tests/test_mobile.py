@@ -138,12 +138,12 @@ class Mobile(Scenario):
 
     def test_home_and_all_sections(self):
         self.cmd("/start")
-        self.assertIn("4.2", self.api.last()["text"])
+        self.assertIn("4.3", self.api.last()["text"])
         self.assertEqual([b["callback_data"] for b in self.buttons()],
                          ["away", "modes", "audience", "animations", "settings"])
         self.assertEqual(len(self.api.last()["reply_markup"]["inline_keyboard"]), 3)
         self.bot.chat(str(PEER), "💚"*40)
-        pages = ("home animations animations:2 audience routes modes ai demo settings template limits manuals "
+        pages = ("home animations animations:2 presence iphone audience routes modes ai demo settings template limits manuals "
                  "schedule status chats:0 history:0 privacy cloud budgets hours type add preview sizes tones "
                  "purge link continuous").split()
         destinations = set()
@@ -196,15 +196,19 @@ class Effects(Scenario):
         for name, frames in FRAMES.items():
             self.assertGreaterEqual(len(frames), 44)
             if name != "gogo":
+                self.assertLessEqual(STEP, 0.22)
                 self.assertGreaterEqual((len(frames)-1)*STEP, 12.8)
+                self.assertLessEqual((len(frames)-1)*STEP, 16)
+                self.assertEqual(frames[-1], LABELS[name].split()[0])
+                self.assertGreaterEqual(len(set(frames[0].replace("\n", "").replace("\ufe0f", ""))), 3)
             self.assertGreaterEqual(len(set(frames)), 20)
             self.assertTrue(all(x!=y for x,y in zip(frames, frames[1:])), name)
             for j, frame in enumerate(frames):
-                side = min(9, j+1, len(frames)-j) if name == "gogo" else min(9, j+1)
+                side = min(9, j+1, len(frames)-j) if name == "gogo" else min(9, len(frames)-j)
                 self.assertEqual(len(frame.splitlines()), side)
                 for line in frame.splitlines():
                     self.assertEqual(len(line.replace("\ufe0f","")), side)
-        self.assertEqual(FRAMES["pulse"][-1].replace("❤️","#").replace("🤍",".").splitlines(),
+        self.assertEqual(FRAMES["pulse"][-9].replace("❤️","#").replace("🤍",".").splitlines(),
                          [".........","..##.##..",".#######.",".#######.",".#######.",
                           "..#####..","...###...","....#....","........."])
 

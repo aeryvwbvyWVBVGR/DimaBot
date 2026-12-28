@@ -21,6 +21,7 @@ class ModerationTests(Scenario):
         self.assertFalse(self.api.last().get("business_connection_id"))
 
     def test_only_new_incoming_in_selected_dialog(self):
+        self.cb("activity:0")  # Isolate per-chat rules from the global activity pause.
         self.go()
         self.enable()
         self.msg("до команды", mid=9)

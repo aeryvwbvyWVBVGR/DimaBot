@@ -184,6 +184,7 @@ class Controls(Scenario):
                         self.assertTrue(0<len(button["callback_data"].encode())<=64)
 
     def test_repeat_and_pause_settings(self):
+        self.cb("activity:0")  # Isolate per-chat rules from the global activity pause.
         self.cb("mode:fixed")
         self.cb("manual:300")
         self.cb("interval:60")
@@ -201,6 +202,9 @@ class Controls(Scenario):
         self.msg(sender=OWNER)
         self.cb("manual:0")
         self.cb("interval:0")
+        self.msg()
+        self.assertEqual(len(self.api.auto()),2)  # No repeat until an explicit reset.
+        self.cb(f"resume:{PEER}")
         self.msg()
         self.assertEqual(len(self.api.auto()),3)
 

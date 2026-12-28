@@ -221,6 +221,7 @@ class Flows(Scenario):
         self.assertEqual(len(self.api.auto()),2)
 
     def test_manual_pause(self):
+        self.cb("activity:0")  # Isolate per-chat rules from the global activity pause.
         self.go()
         self.msg(sender=OWNER)
         self.msg()

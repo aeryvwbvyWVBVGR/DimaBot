@@ -11,6 +11,7 @@ from vault import DAY
 from animations import Animator, COMMANDS
 from wording import KINDS, PRIVACY, INVITE, AUTO_LABEL, AI_LABEL
 from menu import Menu
+from presence import Activity, Phone
 from moderation import Moderation, COMMANDS as FILTER_COMMANDS
 
 _URGENT = re.compile(r"\b(?:срочно+|срочн(?:ая|ый|ое|ые)|срочняк)\b", re.I)
@@ -41,7 +42,7 @@ def label(obj):
     return " ".join((s or obj.get("username") or str(obj["id"])).split())[:45]
 
 
-class Bot(Menu, Moderation):
+class Bot(Menu, Moderation, Activity):
     urgent_text = staticmethod(is_urgent)
 
     def __init__(self, api, vault, clock=time.time, ai=None, secretary=True):
@@ -50,6 +51,8 @@ class Bot(Menu, Moderation):
         self.s = vault.s
         self.owner, self.me = vault.who
         self.clock = clock
+        self.phone = Phone(clock)
+        self.phone_seq = 0
         self.secretary = secretary
         self.ai = ai if ai is not None else Yandex()
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="generation")
@@ -75,7 +78,7 @@ class Bot(Menu, Moderation):
             if len(d) >= 1000:
                 return None
             d[cid] = dict(name=name or cid, allow=False, mute=False, consent=0, asked=0,
-                          last=self.now(), snooze=0, sent=0, intent="", urgent=0)
+                          last=self.now(), snooze=0, template_at=0, urgent=0)
         if name:
             d[cid]["name"] = name
         d[cid]["last"] = self.now()
@@ -162,6 +165,7 @@ class Bot(Menu, Moderation):
                 job["future"].cancel()
 
     def cleanup(self):
+        self.sync_phone()
         now = self.now()
         self.v.prune(now)
         if self.demo_until <= now:
@@ -209,6 +213,10 @@ class Bot(Menu, Moderation):
             return "⏸ Автоответы выключены. Нажми «Включить»."
         if not -20 <= now - date <= 180 or date < s["away"]:
             return "🕓 Старое сообщение. Жду новое."
+        if date < s["resume_at"] or (date < s["activity_until"] <= now):
+            return "⏸ Сообщение получено во время общей паузы."
+        if not urgent and (note := self.active_note()):
+            return note
         if not self.scheduled():
             return "🗓 Сейчас вне расписания."
         if p["snooze"] > now and not urgent:
@@ -286,7 +294,8 @@ class Bot(Menu, Moderation):
                 body = PRIVACY
                 if cmd == "/start":
                     body = "👋 Привет! Отправь вопрос обычным сообщением. Автоответ зависит от настроек Димы.\n\n" + body
-            self.api.call("sendMessage", chat_id=uid, text=body)
+            if not self.active_note():
+                self.api.call("sendMessage", chat_id=uid, text=body, _allow=lambda: not self.active_note())
             return
         if not self.route_matches(cid) and cid not in self.s["chats"] and cmd not in {"/quiet","/noai","/stop"}:
             if not edit:
@@ -361,6 +370,9 @@ class Bot(Menu, Moderation):
                     and not m.get("forward_origin") and not m.get("external_reply")):
                 self.animate(effect, int(cid), s["conn"], m["message_id"])
             return
+        if outgoing:
+            self.mark_activity(m.get("edit_date" if edit else "date", 0))
+        manual = 0 if s["online_hold"] or (self.phone.enabled and s["phone_open"]) else s["manual"]
         if not outgoing and not edit and cmd == "/forget":
             self.forget(cid)
             if fresh:
@@ -384,8 +396,8 @@ class Bot(Menu, Moderation):
         if edit or outgoing:
             self.reset_context(cid)
         if not eligible(m):
-            if outgoing and not edit and cid in s["chats"]:
-                s["chats"][cid]["snooze"] = m["date"] + s["manual"]
+            if outgoing and not edit and cid in s["chats"] and manual:
+                s["chats"][cid]["snooze"] = m["date"] + manual
             if edit and m.get("message_id"):
                 self.deleted(cid, {m["message_id"]}, mark=False)
             if not outgoing and not edit:
@@ -403,7 +415,8 @@ class Bot(Menu, Moderation):
             return
         if outgoing:
             self.record(cid, m, "Я")
-            p["snooze"] = m["date"] + s["manual"] if s["manual"] else 0
+            if manual:
+                p["snooze"] = m["date"] + manual
             return
         if cmd == "/resume" and fresh:
             p.update(optout=False)
@@ -427,6 +440,10 @@ class Bot(Menu, Moderation):
         if reason:
             self.outcome(reason, p)
             return
+        # A series lasts until the *last* incoming message is followed by silence.
+        # Menu views, owner messages and edits must not move this timestamp.
+        if (not cmd or cmd == "/ai") and self.template_active(p):
+            p["template_at"] = now
         # Escalation is independent of the last template, AI jobs and cooldowns.
         if urgent:
             self.urgent(cid, p, m["date"])
@@ -454,19 +471,11 @@ class Bot(Menu, Moderation):
         elif cmd:
             self.outcome("🔹 Команда пропущена. Жду обычное сообщение.", p)
             return
-        recent = p["sent"] >= s["away"] and now-p["sent"] < s["pause"]
-        if mode == "fixed":
-            if recent:
-                self.outcome("⏳ Повтор возможен с " + self.stamp(p["sent"]+s["pause"]), p)
-                return
-            self.deliver(cid, p, s["text"])
+        if mode == "fixed" or p.get("ai_declined"):
+            self.send_template(cid, p)
             return
-        if p.get("ai_declined"):
-            self.deliver(cid, p, s["text"])
-            return
-        if mode == "script" and not cmd and not self.waiting(cid) and (not p.get("greeted") or p["greeted"] < s["away"]
-                                           or (s["pause"] and now-p["greeted"] >= s["pause"])):
-            self.deliver(cid,p,s["text"]+"\n\nЕсли важно, напиши «срочно».",marker="greeted")
+        if mode == "script" and not cmd and not self.waiting(cid) and not self.template_active(p):
+            self.send_template(cid, p, "\n\nЕсли важно, напиши «срочно».")
             return
         if not raw or m.get("forward_origin") or m.get("external_reply"):
             self.deliver(cid, p, "Могу ответить на текст. Напиши свой вопрос сообщением.")
@@ -479,6 +488,22 @@ class Bot(Menu, Moderation):
                 self.local_answer(cid, p, raw, remember=False)
             return
         self.turn(cid, p, m["date"], raw)
+
+    def template_active(self, p):
+        at, gap = p.get("template_at", 0), self.s["pause"]
+        return bool(at and at >= self.s["away"] and (not gap or self.now()-at < gap))
+
+    def send_template(self, cid, p, extra=""):
+        if self.template_active(p):
+            gap = self.s["pause"]
+            detail = ("Следующий ответ возможен после " + self.stamp(p["template_at"] + gap)
+                      + ", если в чате будет тихо." if gap else "Включён режим «Один раз».")
+            self.outcome("💬 Уже ответил в этом чате. " + detail, p)
+            return False
+        if (self.waiting(cid) or {}).get("marker") == "template_at":
+            self.outcome("⏳ Заготовка уже в очереди. Жду разрешения Telegram.", p)
+            return False
+        return self.deliver(cid, p, self.s["text"] + extra, marker="template_at")
 
     def waiting(self, cid):
         return next((j for j in self.deferred if j["cid"]==cid
@@ -529,6 +554,9 @@ class Bot(Menu, Moderation):
                 self.s["error"] = f"🚨 Уведомление владельцу · Telegram {ex.code} · {self.stamp(self.now())}"
         else:
             answer = "🔔 Отправил Диме уведомление. Если дело не терпит, лучше позвони ему напрямую."
+        if note := self.active_note():
+            self.outcome(note, p)
+            return
         self.deliver(cid,p,answer,urgent=True)
 
     def remember(self, cid, question, answer):
@@ -544,7 +572,7 @@ class Bot(Menu, Moderation):
                 raise ValueError()
         except Exception:
             s["ai_status"] = "⚠️ Ошибка простого ИИ. Использован запасной текст."
-            return self.deliver(cid,p,s["text"])
+            return self.send_template(cid, p)
         if reason:
             s["ai_status"] = "⚠️ " + reason + " Ответил простой ИИ."
             answer = "Облачный ИИ недоступен. " + answer if s["mode"]=="ai" else answer
@@ -661,7 +689,8 @@ class Bot(Menu, Moderation):
                      "Если да, отправь /agree. Без согласия история выключена. "
                      "/forget — удалить данные, /privacy — условия.")
         try:
-            self.say(cid,body,True,generated)
+            if not self.say(cid,body,True,generated):
+                return False
         except ApiError as ex:
             if self.retry_later(ex,cid,"message",date or now,attempt,
                                 text=ans,generated=generated,urgent=urgent,question=question,marker=marker):
@@ -671,8 +700,6 @@ class Bot(Menu, Moderation):
             self.remember(cid,question,ans)
         if marker:
             p[marker] = now
-        if not urgent:
-            p["sent"] = now
         if ask:
             p["asked"] = now
         s["delivered"] += 1
@@ -682,7 +709,12 @@ class Bot(Menu, Moderation):
 
     def say(self, cid, text, keep, generated=False):
         s = self.s
+        if note := self.active_note():
+            self.outcome(note, s["chats"].get(cid))
+            return False
         params = {} if cid.startswith("d") else {"business_connection_id": s["conn"]}
+        if self.phone.enabled:
+            params["_allow"] = lambda: not self.active_note()
         self.v.save()  # Checkpoint the update ID before the non-idempotent send.
         prefix = AI_LABEL if generated else AUTO_LABEL
         try:
@@ -697,6 +729,9 @@ class Bot(Menu, Moderation):
             s["error"] = f"⚠️ Telegram {ex.code} · {hint} · {self.stamp(self.now())}"
             self.outcome(s["error"], s["chats"].get(cid))
             raise
+        if result is False:
+            self.outcome("📱 Ответ отменён по сигналу телефона.", s["chats"].get(cid))
+            return False
         if keep and isinstance(result, dict) and eligible(result):
             self.record(cid, result, "Бот")
         return True
