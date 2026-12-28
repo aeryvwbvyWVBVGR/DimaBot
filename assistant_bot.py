@@ -184,7 +184,7 @@ class Bot(Menu):
         if p["snooze"] > now:
             return "✋ Ты ответил сам. Пауза до " + self.stamp(p["snooze"])
         if len(s["rates"]) >= 12:
-            return "⏳ Лимит 12 отправок за минуту. Подожди минуту."
+            return "⏳ Защита Telegram от слишком частых отправок. Повторим позже."
         return ""
 
     def deleted(self, cid, ids, mark=True):
@@ -395,7 +395,7 @@ class Bot(Menu):
     def script(self, cid, p, text, recent):
         now, s = self.now(), self.s
         urgent = bool(re.search(r"\b(срочно|срочная|срочный|срочное|срочняк)\b", text))
-        if urgent and not re.search(r"\bне\s+сроч", text) and now-p["urgent"] >= 3600:
+        if urgent and not re.search(r"\bне\s+сроч", text) and now-p["urgent"] >= 0:
             p["urgent"] = now
             self.v.save()
             notified = False
@@ -441,10 +441,8 @@ class Bot(Menu):
             return
         if not self.ai.ready:
             return self.fallback(cid, p, "Нужны YANDEX_API_KEY и YANDEX_FOLDER_ID.")
-        if s["used"] >= s["daily"]:
-            return self.fallback(cid, p, "Достигнут дневной лимит ИИ.")
         if len(self.tasks) >= 3 or self.now() < self.cooldown:
-            return self.fallback(cid, p, "Сервис ИИ занят. Попробуй позже.")
+            return self.fallback(cid, p, "Сервис ИИ временно занят.")
         s["used"] += 1
         self.outcome("🧠 ИИ готовит ответ.", p)
         self.v.save()
