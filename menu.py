@@ -78,7 +78,7 @@ class Menu(Picker):
         if text.lower() in COMMANDS:
             if (not any(m.get(k) for k in ("forward_origin","external_reply","via_bot","edit_date"))
                     and -20 <= self.now()-m.get("date", 0) <= 60):
-                return self.animate(text[1:].lower(), self.owner)
+                return self.animate(COMMANDS[text.lower()], self.owner)
             return
         match = re.fullmatch(r"/start(?:@\w+)? bizChat([1-9]\d{0,15})", text)
         if match and valid_id(match[1], self.owner, self.me) and self.chat(match[1]):
@@ -390,17 +390,19 @@ class Menu(Picker):
                     summary += "\n🔁 Повтор · "+INTERVALS[s["pause"]]
             rows = [[run], [b("💬 Ответы","modes"), b("👥 Кому отвечать","audience")],
                     [b("🎬 Анимации","animations"), b("⚙️ Настройки","settings")]]
-            return (f"⚡ DimaBot 4.0\n{status}{info}\n\n{mode}\n{summary}\n\n"
+            return (f"⚡ DimaBot 4.1\n{status}{info}\n\n{mode}\n{summary}\n\n"
                     f"👥 {scope}\n📍 {route}" +
                     (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
         if page == "animations":
             choices = grid([b(title, "fx:"+code) for code, title in LABELS.items()])
-            guide = "\n".join(f"{title}   /{code}" for code, title in LABELS.items())
-            return ("🎬 Анимации\nНажми кнопку для просмотра здесь. Чтобы показать другу, "
-                    "сам отправь команду в его личный чат.\n\n"+guide+
-                    "\n\n⏹ /stopfx остановит эффект в этом чате.\n\n"
-                    "Нужны подключённый профиль, право отвечать и входящее за 24 часа. "
-                    "Команда останется в переписке.",
+            guide = "\n".join(f"{title}   /{code}" for code, title in LABELS.items()
+                              if code not in {"gogo", "smooth"})
+            return ("🎬 Анимации\nКнопки показывают эффект только тебе. Для друга отправь "
+                    "команду отдельным сообщением в его чат.\n\n"
+                    "❤️ /gogo или ❤️ magic — сердечки меняются прямо в сообщении.\n"
+                    "🎞 /smooth — те же сердца в темпе ролика, по кругу.\n\n"+guide+
+                    "\n\n⏹ /stopfx останавливает смену эмодзи. Роликом управляет Telegram.\n\n"
+                    "Нужны подключённый профиль, право отвечать и входящее за 24 часа.",
                     choices+[[b("⏹ Стоп","fx:stopfx")]]+nav())
         if page == "picked" and s["form"] and s["form"]["step"] == "picked":
             form = s["form"]

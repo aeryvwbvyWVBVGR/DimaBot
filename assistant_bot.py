@@ -312,10 +312,10 @@ class Bot(Menu):
             return
         self.handle(m, edit, cid, outgoing)
 
-    def animate(self, name, chat_id, connection=""):
+    def animate(self, name, chat_id, connection="", source_id=None):
         self.v.save()  # Never replay a command after restarting mid-animation.
         try:
-            self.fx.start(name, chat_id, connection)
+            self.fx.start(name, chat_id, connection, source_id)
         except ApiError as ex:
             note = f"🎬 Telegram {ex.code}. Не удалось запустить анимацию."
             if connection:
@@ -330,6 +330,8 @@ class Bot(Menu):
     def handle(self, m, edit, cid, outgoing):
         if any(m.get(k) for k in ("sender_business_bot", "is_from_offline", "via_bot", "is_automatic_forward")):
             return
+        if outgoing and edit and self.fx.observe_edit(self.s["conn"], int(cid), m):
+            return
         now, s = self.now(), self.s
         fresh = -20 <= now - m.get("date", 0) <= 180 and (cid.startswith("d") or s["reply"])
         raw = (m.get("text") or "").strip()
@@ -341,10 +343,12 @@ class Bot(Menu):
             return
         # Only a command typed by the owner can start an effect. It neither
         # snoozes the auto-responder nor enters chat history or the AI context.
-        if cmd in COMMANDS:
-            if (outgoing and not edit and raw.lower() == cmd and fresh and eligible(m)
-                    and now - m["date"] <= 60 and not m.get("edit_date")):
-                self.animate(cmd[1:], int(cid), s["conn"])
+        effect = COMMANDS.get(raw.lower())
+        if effect or cmd in COMMANDS:
+            if (effect and outgoing and not edit and fresh and eligible(m)
+                    and now - m["date"] <= 60 and not m.get("edit_date")
+                    and not m.get("forward_origin") and not m.get("external_reply")):
+                self.animate(effect, int(cid), s["conn"], m["message_id"])
             return
         if not outgoing and not edit and cmd == "/forget":
             self.forget(cid)

@@ -138,7 +138,7 @@ class Mobile(Scenario):
 
     def test_home_and_all_sections(self):
         self.cmd("/start")
-        self.assertIn("4.0", self.api.last()["text"])
+        self.assertIn("4.1", self.api.last()["text"])
         self.assertEqual([b["callback_data"] for b in self.buttons()],
                          ["away", "modes", "audience", "animations", "settings"])
         self.assertEqual(len(self.api.last()["reply_markup"]["inline_keyboard"]), 3)
@@ -191,16 +191,17 @@ class Effects(Scenario):
         self.bot.fx.pool.shutdown(wait=True)
 
     def test_pattern_and_every_frame(self):
-        self.assertEqual(set(FRAMES), set(LABELS))
+        self.assertEqual(set(FRAMES) | {"smooth"}, set(LABELS))
         self.assertGreaterEqual(len(FRAMES), 6)
         for name, frames in FRAMES.items():
             self.assertGreaterEqual(len(frames), 8)
             self.assertTrue(all(x!=y for x,y in zip(frames, frames[1:])), name)
-            for frame in frames:
-                self.assertEqual(len(frame.splitlines()), 9)
+            for j, frame in enumerate(frames):
+                side = min(9, len(frames)-j) if name == "gogo" else 9
+                self.assertEqual(len(frame.splitlines()), side)
                 for line in frame.splitlines():
-                    self.assertEqual(len(line.replace("\ufe0f","")), 9)
-        self.assertEqual(FRAMES["gogo"][-1].replace("❤️","#").replace("🤍",".").splitlines(),
+                    self.assertEqual(len(line.replace("\ufe0f","")), side)
+        self.assertEqual(FRAMES["pulse"][-1].replace("❤️","#").replace("🤍",".").splitlines(),
                          [".........","..##.##..",".#######.",".#######.",".#######.",
                           "..#####..","...###...","....#....","........."])
 
@@ -208,13 +209,12 @@ class Effects(Scenario):
         self.msg("/gogo", sender=OWNER)
         self.assertFalse(self.bot.process(self.last))
         self.finish()
-        sent = self.api.auto()
-        self.assertEqual(len(sent), 1)
+        self.assertFalse(self.api.auto())
         edits = [v for k,v in self.api.calls if k=="editMessageText"]
-        self.assertEqual([sent[0]["text"]]+[e["text"] for e in edits], list(FRAMES["gogo"]))
+        self.assertEqual([e["text"] for e in edits], list(FRAMES["gogo"]))
         for e in edits:
             self.assertEqual((e["chat_id"], e["business_connection_id"], e["message_id"]),
-                             (PEER, "abc", 90001))
+                             (PEER, "abc", self.last["business_message"]["message_id"]))
         self.assertFalse(self.s["away"] or self.s["chats"] or self.bot.fx.active)
 
     def test_invalid_commands_and_unauthorized_peers(self):
@@ -226,11 +226,17 @@ class Effects(Scenario):
                    dict(business_connection_id="else"), dict(chat={"type":"group","id":-5})]:
             self.msg("/gogo", sender=OWNER, **kw)
         self.msg("/gogo лишний текст", sender=OWNER)
+        self.msg("❤️ magic", sender=OWNER, forward_origin={"type": "user"})
+        self.msg("❤️ magic", sender=OWNER, edit=True)
+        self.msg("❤️ magic")
+        self.msg("/smooth")
+        self.msg("/magic", sender=OWNER, mid=0)
         self.cb("fx:gogo", uid=PEER)
         self.update(business_connection=conn(reply=False))
         self.msg("/gogo", sender=OWNER)
         self.finish()
         self.assertFalse(self.api.auto())
+        self.assertFalse(any(k.startswith("editMessage") for k, _ in self.api.calls))
 
     def test_preview_stays_in_owner_chat(self):
         self.cmd("/animations")
@@ -278,17 +284,17 @@ class Effects(Scenario):
         def limited(method, **params):
             if method == "editMessageText":
                 edits.append(params["text"])
-                if len(edits)==1:
+                if len(edits)==2:
                     raise ApiError(429, 1)
-                if len(edits)==3:
-                    raise ApiError(400, unchanged=True)
                 if len(edits)==4:
+                    raise ApiError(400, unchanged=True)
+                if len(edits)==5:
                     raise ApiError(403)
             return real(method, **params)
 
         with patch.object(self.api, "call", side_effect=limited), redirect_stdout(StringIO()):
             self.msg("/star", sender=OWNER)
             self.finish()
-        self.assertEqual(edits, [FRAMES["star"][n] for n in (1,1,2,3)])
-        self.assertEqual(len(self.api.auto()), 1)
+        self.assertEqual(edits, [FRAMES["star"][n] for n in (0,1,1,2,3)])
+        self.assertFalse(self.api.auto())
         self.assertFalse(self.bot.fx.active)

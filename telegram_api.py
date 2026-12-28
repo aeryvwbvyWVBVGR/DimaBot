@@ -1,10 +1,12 @@
 """Small Telegram Bot API client. Never log URLs, tokens or response bodies."""
 import json
-from http.client import HTTPException
+from contextlib import contextmanager
+from http.client import HTTPException, HTTPSConnection
 import re
 import secrets
 import time
 from urllib import error, request
+from urllib.parse import urlsplit
 
 MB = 1024 * 1024
 MAX_FILE = 10 * MB
@@ -13,11 +15,23 @@ UPDATES = ["message", "edited_message", "callback_query", "business_connection",
 
 
 class ApiError(Exception):
-    def __init__(self, code=0, retry_after=0, unchanged=False):
+    def __init__(self, code=0, retry_after=0, unchanged=False, uneditable=False):
+        self.uneditable = uneditable
         self.unchanged = unchanged
         self.code = code
         self.retry_after = retry_after
         super().__init__(f"Telegram API ({code})")
+
+    @classmethod
+    def from_response(cls, code, body):
+        description = str(body.get("description", "")).lower()
+        same = "message is not modified" in description
+        uneditable = "message can't be edited" in description or "message cannot be edited" in description
+        try:
+            delay = int(body.get("parameters", {}).get("retry_after", 0))
+        except (ValueError, TypeError, AttributeError):
+            delay = 0
+        return cls(code, delay, same, uneditable)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -41,21 +55,48 @@ class Telegram:
             with self._opener.open(req, timeout=timeout) as response:
                 obj = json.load(response)
         except error.HTTPError as ex:
-            code, retry, same = ex.code, 0, False
             try:
                 body = json.loads(ex.read(65536))
-                same = "message is not modified" in str(body.get("description", "")).lower()
-                retry = int(body.get("parameters", {}).get("retry_after", 0))
-            except (ValueError, TypeError, AttributeError, OSError, HTTPException):
-                pass
+            except (ValueError, OSError, HTTPException):
+                body = {}
             finally:
                 ex.close()
-            raise ApiError(code, retry, same) from None
+            raise ApiError.from_response(ex.code, body if isinstance(body, dict) else {}) from None
         except (HTTPException, OSError, ValueError, TimeoutError, EOFError):
             raise ApiError() from None
         if not obj.get("ok"):
-            raise ApiError(obj.get("error_code", 0), obj.get("parameters", {}).get("retry_after", 0))
+            raise ApiError.from_response(obj.get("error_code", 0), obj)
         return obj["result"]
+
+    @contextmanager
+    def edit_stream(self, **target):
+        """One private HTTPS connection per worker. Leave configured proxies intact."""
+        endpoint = urlsplit(self._url + "editMessageText")
+        if (endpoint.scheme != "https" or endpoint.netloc != "api.telegram.org"
+                or request.getproxies().get("https")):
+            yield lambda text: self.call("editMessageText", text=text, **target)
+            return
+        conn = HTTPSConnection(endpoint.netloc, timeout=8)
+
+        def edit(text):
+            data = json.dumps(dict(target, text=text), ensure_ascii=False).encode()
+            try:
+                conn.request("POST", endpoint.path, data, {"Content-Type": "application/json"})
+                with conn.getresponse() as response:
+                    status = response.status
+                    body = json.load(response)
+            except (HTTPException, OSError, ValueError, EOFError):
+                conn.close()
+                raise ApiError() from None
+            if not isinstance(body, dict):
+                raise ApiError(status)
+            if status != 200 or not body.get("ok"):
+                raise ApiError.from_response(body.get("error_code", status), body)
+
+        try:
+            yield edit
+        finally:
+            conn.close()
 
     def call(self, method, **params):
         # Space bursts to a single destination instead of dropping messages.
@@ -91,11 +132,22 @@ class Telegram:
             "voice": ("sendVoice", "audio/ogg", "ogg"),
             "video_note": ("sendVideoNote", "video/mp4", "mp4"),
         }[kind]
-        boundary = secrets.token_hex(24)
-        parts = []
         params = dict(chat_id=owner_id, protect_content="true", disable_notification="true",
                       reply_markup=json.dumps({"inline_keyboard": [[
                           {"text": "Закрыть вложение", "callback_data": "closemedia"}]]}))
+        return self._upload(method, params, kind, mime, ext, data)
+
+    def send_effect(self, data, **target):
+        if "message_id" in target:
+            target["media"] = json.dumps({"type": "animation", "media": "attach://animation"})
+            method = "editMessageMedia"
+        else:
+            method = "sendAnimation"
+        return self._upload(method, target, "animation", "video/mp4", "mp4", data)
+
+    def _upload(self, method, params, kind, mime, ext, data):
+        boundary = secrets.token_hex(24)
+        parts = []
         for key, value in params.items():
             parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"'
                           f'\r\n\r\n{value}\r\n').encode())

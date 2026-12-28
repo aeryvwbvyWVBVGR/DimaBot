@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, nullcontext
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -55,6 +55,9 @@ class Fake:
         if method=="getWebhookInfo":
             return {"url":""}
         return True
+
+    def edit_stream(self, **target):
+        return nullcontext(lambda text: self.call("editMessageText", text=text, **target))
 
     def download(self,file_id):
         self.downloads.append(file_id)
