@@ -1,24 +1,25 @@
-"""Recorded patterns, pacing, business targets and the optional silent MP4."""
-from email.parser import BytesParser
-from email.policy import default
+"""Recorded patterns, opening frames, pacing and business targets."""
 from io import BytesIO
 import json
 from unittest import TestCase
 from unittest.mock import patch, Mock
 
-from animations import Animator, FRAMES, MOVIE
-import magic
+from animations import Animator, FRAMES
+import heart
 from telegram_api import ApiError, Telegram
 from test_bot import Scenario, Fake, OWNER, PEER
 
 
 class Sequence(TestCase):
     def test_colors_mosaic_fill_and_shrink(self):
-        frames = FRAMES["gogo"]
+        sequence = FRAMES["gogo"]
+        self.assertEqual(len(sequence), 89)
+        self.assertEqual(sequence[:9], tuple(reversed(sequence[-9:])))
+        frames = sequence[11:]
         self.assertEqual(len(frames), 78)
         self.assertEqual(len(set(frames[8:23])), 15)
-        self.assertEqual(len(magic.MOSAICS), 15)
-        for i, color in enumerate(magic.PALETTE[1:]):
+        self.assertEqual(len(heart.MOSAICS), 15)
+        for i, color in enumerate(heart.PALETTE[1:]):
             self.assertEqual(frames[i].count(color), 34)
             self.assertEqual(frames[i].count("🤍"), 47)
         self.assertEqual(frames[9].splitlines(), [
@@ -30,12 +31,12 @@ class Sequence(TestCase):
         self.assertEqual(frames[23], frames[0])
         base = frames[0]
         for j in range(24, 70):
-            base = base.replace("🤍", "❤️", 2 if magic.TICKS[j] == 375 else 1)
+            base = base.replace("🤍", "❤️", 2 if heart.TICKS[j+11] == 375 else 1)
             self.assertEqual(frames[j], base)
         for frame, n in zip(frames[-9:], range(9, 0, -1)):
             self.assertEqual(frame, "\n".join(["❤️"*n]*n))
-        self.assertTrue(all(d > 0 for d in magic.DELAYS))
-        self.assertAlmostEqual(sum(magic.DELAYS), (602-126)/30)
+        self.assertTrue(all(d > 0 for d in heart.DELAYS))
+        self.assertAlmostEqual(sum(heart.DELAYS), (602-52)/30)
 
     def test_latency_counts_towards_pacing(self):
         api = Fake()
@@ -58,9 +59,9 @@ class Sequence(TestCase):
         stop.wait.side_effect = wait
         with patch("animations.monotonic", lambda: clock[0]), patch("animations.Event", return_value=stop):
             fx.start("gogo", PEER, "abc", 17).result(timeout=3)
-        self.assertEqual(len(seen), 78)
-        for when, tick in zip(seen, magic.TICKS):
-            self.assertAlmostEqual(when, (tick-126)/30)
+        self.assertEqual(len(seen), 89)
+        for when, tick in zip(seen, heart.TICKS):
+            self.assertAlmostEqual(when, (tick-52)/30)
 
     def test_edits_reuse_https_and_respect_telegram_delay(self):
         def response(status, **extra):
@@ -94,7 +95,7 @@ class Sequence(TestCase):
     def test_disconnected_worker_retries_same_frame(self):
         fx = Animator(Fake())
         self.addCleanup(fx.close)
-        edit = Mock(side_effect=[ApiError(0), ApiError(400, unchanged=True)] + [None]*9)
+        edit = Mock(side_effect=[ApiError(0), ApiError(400, unchanged=True)] + [None]*len(FRAMES["pulse"]))
         stop = Mock()
         stop.wait.return_value = False
         fx._run_frames(stop, "pulse", 0, edit)
@@ -102,53 +103,35 @@ class Sequence(TestCase):
                          [FRAMES["pulse"][1]] + list(FRAMES["pulse"][1:]))
         self.assertIn(((0.35,), {}), stop.wait.call_args_list)
 
-    def test_video_edit_and_preview_are_valid_multipart(self):
-        api = Telegram("1:" + "x"*24)
-        data = MOVIE.read_bytes()
-        self.assertEqual(data[4:8], b"ftyp")
-        self.assertIn(b"avc1", data)
-        self.assertNotIn(b"soun", data)
-        for target in (dict(chat_id=OWNER), dict(chat_id=PEER, business_connection_id="abc", message_id=23)):
-            with patch.object(api, "_send") as send:
-                api.send_effect(data, **target)
-            method, body, mime, _ = send.call_args.args
-            parts = BytesParser(policy=default).parsebytes(
-                b"Content-Type: "+mime.encode()+b"\r\n\r\n"+body)
-            fields = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
-                      for p in parts.iter_parts()}
-            self.assertEqual(fields.pop("animation"), data)
-            if "message_id" in target:
-                self.assertEqual(method, "editMessageMedia")
-                self.assertEqual(json.loads(fields.pop("media")),
-                                 {"type": "animation", "media": "attach://animation"})
-            else:
-                self.assertEqual(method, "sendAnimation")
-            self.assertEqual(fields, {k:str(v).encode() for k,v in target.items()})
-
 
 class Routing(Scenario):
     def setUp(self):
         super().setUp()
         self.bot.fx.interval = 0
 
-    def test_typed_aliases(self):
-        for i, alias in enumerate(("❤️ magic", "❤ magic", "/magic"), 12):
-            with patch.object(self.bot.fx, "start") as play:
-                self.msg(alias, sender=OWNER, mid=i)
-                play.assert_called_once_with("gogo", PEER, "abc", i)
+    def test_old_triggers_no_longer_animate(self):
         with patch.object(self.bot.fx, "start") as play:
-            self.cmd("❤️ magic")
-            play.assert_called_once_with("gogo", OWNER, "", None)
+            for alias in ("❤️ magic", "❤ magic", "/magic", "/smooth"):
+                self.msg(alias, sender=OWNER)
+                self.cmd(alias)
+            self.cb("fx:smooth")
+            self.assertIn("Анимации", self.api.last()["text"])
+            play.assert_not_called()
+        self.assertFalse(any(k in ("sendAnimation","editMessageMedia") for k,_ in self.api.calls))
 
-    def test_smooth_is_one_edit_and_owner_preview_is_new(self):
-        self.api.send_effect = Mock()
-        self.msg("/smooth", mid=77, sender=OWNER)
-        self.api.send_effect.assert_called_once_with(MOVIE.read_bytes(), chat_id=PEER,
-                                                     business_connection_id="abc", message_id=77)
-        self.assertFalse(self.bot.fx.active)
-        self.cb("fx:smooth")
-        self.api.send_effect.assert_called_with(MOVIE.read_bytes(), chat_id=OWNER)
-        self.assertFalse(self.api.auto())
+    def test_menu_pages_cover_all_effects(self):
+        commands = []
+        for page in ("animations","animations:2"):
+            self.cb(page)
+            screen = self.api.last()
+            for row in screen["reply_markup"]["inline_keyboard"]:
+                for button in row:
+                    action = button["callback_data"]
+                    if action.startswith("fx:") and action != "fx:stopfx":
+                        commands.append(action[3:])
+                        self.assertIn("/"+action[3:], screen["text"])
+        self.assertEqual(commands, list(FRAMES))
+        self.assertEqual(len(set(commands)), 14)
 
     def test_only_explicit_edit_refusal_falls_back_to_one_new_post(self):
         call = self.api.call

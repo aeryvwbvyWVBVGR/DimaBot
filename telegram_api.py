@@ -137,14 +137,6 @@ class Telegram:
                           {"text": "Закрыть вложение", "callback_data": "closemedia"}]]}))
         return self._upload(method, params, kind, mime, ext, data)
 
-    def send_effect(self, data, **target):
-        if "message_id" in target:
-            target["media"] = json.dumps({"type": "animation", "media": "attach://animation"})
-            method = "editMessageMedia"
-        else:
-            method = "sendAnimation"
-        return self._upload(method, target, "animation", "video/mp4", "mp4", data)
-
     def _upload(self, method, params, kind, mime, ext, data):
         boundary = secrets.token_hex(24)
         parts = []

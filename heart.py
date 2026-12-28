@@ -1,4 +1,4 @@
-"""The heart sequence. Each timestamp is a frame number at 30 fps (first edit = 126)."""
+"""Heart choreography. Times are in 30 fps ticks. The recorded color cycle starts at 126."""
 
 HEART = (
     ".........",
@@ -55,6 +55,13 @@ def silhouette(colors, filled=0):
 
 def sequence():
     red = "1" * 34
+    # Reverse the closing steps, then peel the border off the full square.
+    for tick, side in zip(reversed(SHRINK), range(1, 9)):
+        yield COLORS[0] - 25 - (tick - SHRINK[0]), "\n".join(["❤️" * side] * side)
+    for radius in range(4, 1, -1):
+        yield COLORS[0] - radius*5, "\n".join(
+            "".join("❤️" if c == "#" or max(abs(y-4), abs(x-4)) <= radius else "🤍"
+                    for x, c in enumerate(row)) for y, row in enumerate(HEART))
     for color, tick in enumerate(COLORS, 1):
         yield tick, silhouette(str(color) * 34)
     for tick, pattern in MOSAICS:

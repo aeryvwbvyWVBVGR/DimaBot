@@ -3,7 +3,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
-from animations import FRAMES, LABELS
+from animations import FRAMES, LABELS, STEP
 from menu import width
 from picker import CANCEL
 from telegram_api import ApiError
@@ -138,12 +138,12 @@ class Mobile(Scenario):
 
     def test_home_and_all_sections(self):
         self.cmd("/start")
-        self.assertIn("4.1", self.api.last()["text"])
+        self.assertIn("4.2", self.api.last()["text"])
         self.assertEqual([b["callback_data"] for b in self.buttons()],
                          ["away", "modes", "audience", "animations", "settings"])
         self.assertEqual(len(self.api.last()["reply_markup"]["inline_keyboard"]), 3)
         self.bot.chat(str(PEER), "💚"*40)
-        pages = ("home animations audience routes modes ai demo settings template limits manuals "
+        pages = ("home animations animations:2 audience routes modes ai demo settings template limits manuals "
                  "schedule status chats:0 history:0 privacy cloud budgets hours type add preview sizes tones "
                  "purge link continuous").split()
         destinations = set()
@@ -191,13 +191,16 @@ class Effects(Scenario):
         self.bot.fx.pool.shutdown(wait=True)
 
     def test_pattern_and_every_frame(self):
-        self.assertEqual(set(FRAMES) | {"smooth"}, set(LABELS))
-        self.assertGreaterEqual(len(FRAMES), 6)
+        self.assertEqual(set(FRAMES), set(LABELS))
+        self.assertEqual(len(FRAMES), 14)
         for name, frames in FRAMES.items():
-            self.assertGreaterEqual(len(frames), 8)
+            self.assertGreaterEqual(len(frames), 44)
+            if name != "gogo":
+                self.assertGreaterEqual((len(frames)-1)*STEP, 12.8)
+            self.assertGreaterEqual(len(set(frames)), 20)
             self.assertTrue(all(x!=y for x,y in zip(frames, frames[1:])), name)
             for j, frame in enumerate(frames):
-                side = min(9, len(frames)-j) if name == "gogo" else 9
+                side = min(9, j+1, len(frames)-j) if name == "gogo" else min(9, j+1)
                 self.assertEqual(len(frame.splitlines()), side)
                 for line in frame.splitlines():
                     self.assertEqual(len(line.replace("\ufe0f","")), side)
@@ -242,7 +245,7 @@ class Effects(Scenario):
         self.cmd("/animations")
         rows = self.api.last()["reply_markup"]["inline_keyboard"]
         self.assertEqual({b["callback_data"] for row in rows for b in row},
-                         {"fx:"+key for key in LABELS} | {"fx:stopfx", "home"})
+                         {"fx:"+key for key in list(LABELS)[:7]} | {"fx:stopfx", "home", "animations:2"})
         self.cb("fx:bloom")
         self.finish()
         payloads = [x for t,x in self.api.calls if t=="editMessageText" or t=="sendMessage"][1:]

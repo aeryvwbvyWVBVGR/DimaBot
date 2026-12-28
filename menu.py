@@ -91,7 +91,7 @@ class Menu(Picker):
         if cmd == "/stop":
             self.stop()
             return self.show("home", note="⏸ Ответы выключены. История управляется отдельно.")
-        pages = {"/animations":"animations", "/add":"add", "/people":"pick",
+        pages = {"/animations":"animations", "/mute":"chats:0", "/unmute":"chats:0", "/add":"add", "/people":"pick",
                  "/forget":"purge", "/privacy":"privacy", "/preview":"preview",
                  "/menu":"home", "/start":"home", "/cancel":"home", "/status":"refresh",
                  "/settings":"settings", "/help":"link", "/test":"demo", "/free":"free"}
@@ -182,7 +182,7 @@ class Menu(Picker):
 
     def audience_count(self, direct_only=False):
         return sum(1 for cid,p in self.s["chats"].items() if self.route_matches(cid)
-                   and (not direct_only or cid.startswith("d")) and p["allow"] and not p["mute"] and not p.get("optout"))
+                   and (not direct_only or cid.startswith("d")) and p["allow"] and not p["mute"] and not p.get("filter_since") and not p.get("optout"))
 
     def connection_label(self):
         if self.s["reply"] and self.s["conn"]:
@@ -229,8 +229,10 @@ class Menu(Picker):
         s, now = self.s, self.now()
         bits = cmd.split(":")
         page, arg = bits[0], bits[1] if len(bits)>1 else ""
-        if page == "fx" and arg in {*LABELS, "stopfx"}:
-            return self.animate(arg, self.owner)
+        if page == "fx":
+            if arg in {*LABELS, "stopfx"}:
+                return self.animate(arg, self.owner)
+            return self.show("animations", mid, "Обновил список эффектов.")
         if page == "closemedia":
             if mid:
                 self.api.call("deleteMessage", chat_id=self.owner, message_id=mid)
@@ -242,6 +244,13 @@ class Menu(Picker):
         if s.get("picker_open"):
             mid = self.hide_picker() or mid
         self.sandbox.clear()
+        if page == "filteron":
+            form = s["form"] or {}
+            if (form.get("step") == "filter" and form["until"] > now and form["cid"] == arg
+                    and form["conn"] == s["conn"] and len(bits) == 3 and form["nonce"] == bits[2]):
+                s["form"] = None
+                return self.show("p:"+arg, mid, self.set_filter(arg, True))
+            return self.show("chats:0", mid, "⌛ Подтверждение устарело. Открой карточку заново.")
         if page not in ("review", "save", "picked"):
             s["form"] = None
         if page == "pick":
@@ -349,7 +358,7 @@ class Menu(Picker):
             if valid_id(arg.removeprefix("d"), self.owner, self.me) and self.chat(arg):
                 return self.show("p:"+arg, mid, "Нажми «Выбрать», чтобы добавить этот чат.")
             return self.show("add", mid, "⚠️ Проверь ID и лимит 1000 чатов.")
-        if page in ("chats","history","p","allow","mute","del","confirm","h","view","old","file","resume","unselect"):
+        if page in ("chats","history","p","allow","mute","del","confirm","h","view","old","file","resume","unselect","filterask","filteroff"):
             return self.people(page, bits, mid, note)
         text, rows = self.screen(page, arg)
         self.render(mid, text, rows, note)
@@ -390,20 +399,20 @@ class Menu(Picker):
                     summary += "\n🔁 Повтор · "+INTERVALS[s["pause"]]
             rows = [[run], [b("💬 Ответы","modes"), b("👥 Кому отвечать","audience")],
                     [b("🎬 Анимации","animations"), b("⚙️ Настройки","settings")]]
-            return (f"⚡ DimaBot 4.1\n{status}{info}\n\n{mode}\n{summary}\n\n"
+            return (f"⚡ DimaBot 4.2\n{status}{info}\n\n{mode}\n{summary}\n\n"
                     f"👥 {scope}\n📍 {route}" +
                     (f"\n🕓 {schedule} · Уфа" if s["schedule"] else ""), rows)
         if page == "animations":
-            choices = grid([b(title, "fx:"+code) for code, title in LABELS.items()])
-            guide = "\n".join(f"{title}   /{code}" for code, title in LABELS.items()
-                              if code not in {"gogo", "smooth"})
-            return ("🎬 Анимации\nКнопки показывают эффект только тебе. Для друга отправь "
-                    "команду отдельным сообщением в его чат.\n\n"
-                    "❤️ /gogo или ❤️ magic — сердечки меняются прямо в сообщении.\n"
-                    "🎞 /smooth — те же сердца в темпе ролика, по кругу.\n\n"+guide+
-                    "\n\n⏹ /stopfx останавливает смену эмодзи. Роликом управляет Telegram.\n\n"
-                    "Нужны подключённый профиль, право отвечать и входящее за 24 часа.",
-                    choices+[[b("⏹ Стоп","fx:stopfx")]]+nav())
+            second = arg == "2"
+            items = list(LABELS.items())[7:] if second else list(LABELS.items())[:7]
+            choices = grid([b(title, "fx:"+code) for code, title in items])
+            guide = "\n".join(f"{title}   /{code}" for code, title in items)
+            turn = b("‹ Первые 7", "animations") if second else b("Ещё 7 ›", "animations:2")
+            return (f"🎬 Анимации · {2 if second else 1}/2\n"
+                    "Нажми для просмотра здесь. Для друга отправь команду в его личный чат.\n\n"
+                    +guide+"\n\nКаждый узор вырастает из одного эмодзи. "
+                    "Остановить в этом чате — /stopfx.",
+                    choices+[[b("⏹ Стоп","fx:stopfx"), turn]]+nav())
         if page == "picked" and s["form"] and s["form"]["step"] == "picked":
             form = s["form"]
             names = "\n".join("• "+name for name in form["people"].values())
@@ -424,6 +433,7 @@ class Menu(Picker):
                     "бот сможет найти подключение, даже если его пропустил.")
             return (f"🩺 Диагностика\n{self.connection_label() if s['route']!='direct' else '🤖 Прямой чат доступен'}\n📍 {route} · {scope}\n"
                     f"{status}\n{mode}\n🗓 {schedule} · Уфа\n\n"
+                    f"🔇 Удалять входящие · {yn(s.get('can_delete'))} · чатов {sum(bool(p.get('filter_since')) for p in s['chats'].values())}\n"
                     f"📥 Входящих · {s['received']}   📤 Ответов · {s['delivered']}\n\n"
                     f"⏳ В очереди · {sum(1+len(j['next']) for j in [*self.deferred,*self.tasks.values()])}\n"
                     f"🚨 Уведомления за час · {len(s['alerts'])}\n{s['ai_status']}\n\nПоследнее событие\n{last}\n\n" + (f"Последняя ошибка\n{s['error']}\n\n" if s["error"] else "")
@@ -585,7 +595,7 @@ class Menu(Picker):
                          key=lambda k:s["chats"][k]["last"], reverse=True)
             index = min(index, max(0, (len(ids)-1)//7))
             text = ("📚 История  ·  7 дней\nВыбери диалог." if hist else
-                    "💬 Мои чаты\n✓ выбран   ·   — не выбран   ·   × исключён\n👤 профиль   ·   🤖 чат с ботом")
+                    "💬 Мои чаты\n✓ выбран   ·   — не выбран   ·   × исключён\n🔇 автоудаление  ·  /mute и /unmute\n👤 профиль   ·   🤖 чат с ботом")
             if not ids:
                 text += ("\n\nПока нет сохранённых сообщений. Проверь настройки и согласие собеседника."
                          if hist else "\n\nЗдесь появятся новые диалоги. Можно выбрать людей заранее.")
@@ -593,6 +603,8 @@ class Menu(Picker):
             for cid in ids[index*7:index*7+7]:
                 p = s["chats"][cid]
                 icon = "×" if p["mute"] or p.get("optout") else ("✓" if s["scope"] == "all" or p["allow"] else "—")
+                if p.get("filter_since"):
+                    icon = "🔇"
                 rows.append([b(icon+(" 🤖 " if cid.startswith("d") else " 👤 ")+p["name"][:27], ("h:"+cid+":0") if hist else ("p:"+cid))])
             turn = []
             if index:
@@ -609,6 +621,18 @@ class Menu(Picker):
             p = s["chats"].get(cid)
             if not p:
                 return self.show("chats:0", mid, "Чат уже очищен.")
+            if page in ("filterask", "filteroff"):
+                if not cid.isdecimal() or not s["conn"]:
+                    return self.show("chats:0", mid, "🔒 Нужен подключённый личный чат профиля.")
+                if page == "filteroff":
+                    return self.show("p:"+cid, mid, self.set_filter(cid, False))
+                nonce = token_hex(4)
+                s["form"] = dict(step="filter", nonce=nonce, until=now+120, cid=cid, conn=s["conn"])
+                return self.render(mid, f"🔇 Удалять входящие?\n👤 {p['name']} · ID {cid}\n\n"
+                                   "Бот будет запрашивать удаление новых сообщений собеседника. "
+                                   "Отменить удаление нельзя. Старые сообщения останутся.\n\n"
+                                   "Для выключения отправь /unmute в этот диалог.",
+                                   [[b("🔇 Включить удаление", "filteron:"+cid+":"+nonce)]]+nav("p:"+cid))
             if page == "del":
                 self.forget(cid)
                 return self.show("chats:0", mid, "Данные чата удалены. В режиме «Всем» новые сообщения снова подходят.")
@@ -648,6 +672,12 @@ class Menu(Picker):
                         rows.append([b("⭐ Выбрать", "allow:"+cid), b("🚫 Исключить", "mute:"+cid)])
                     else:
                         rows.append([b("🚫 Исключить", "mute:"+cid)])
+                if cid.isdecimal() and s["conn"]:
+                    if p.get("filter_since"):
+                        text += "\n🔇 Автоудаление входящих включено"
+                        rows.append([b("🔔 Отключить /mute", "filteroff:"+cid)])
+                    else:
+                        rows.append([b("🔇 Автоудаление · /mute", "filterask:"+cid)])
                 if p["snooze"] > now:
                     text += "\n✋ Пауза до " + self.stamp(p["snooze"])
                 if p["snooze"] > now or (s["mode"]=="fixed" and p["sent"] and p["sent"]+s["pause"] > now):

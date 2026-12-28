@@ -1,135 +1,15 @@
 """Emoji edits on an explicit owner command or a private bot preview."""
 from collections import deque
-from pathlib import Path
 from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 
-import magic
-from magic import HEART
+import heart
+from patterns import FRAMES, LABELS
 from telegram_api import ApiError
 
-LABELS = {
-    "gogo": "❤️ Сердца", "smooth": "🎞 Плавно",
-    "pulse": "💓 Пульс", "bloom": "🌷 Тюльпан",
-    "star": "⭐ Звезда", "fire": "🔥 Пламя",
-    "wave": "🌊 Волна", "party": "🎆 Салют",
-}
-BUD = (
-    ".........",
-    "..#.#.#..",
-    "..#####..",
-    "..#####..",
-    "...###...",
-    "....s....",
-    "..s.s.s..",
-    "...sss...",
-    "....s....",
-)
-STAR = (
-    "....#....",
-    "....#....",
-    "...###...",
-    "#########",
-    ".#######.",
-    "..#####..",
-    "..##.##..",
-    ".##...##.",
-    ".#.....#.",
-)
-
-
-def draw(pixel):
-    return "\n".join("".join(pixel(x, y) for x in range(9)) for y in range(9))
-
-
-def hearts():
-    # A pulse, two lobes, then a diagonal highlight and the full silhouette.
-    for radius in (0, 1, 2, 1, 2, 3):
-        yield draw(lambda x, y: "❤️" if HEART[y][x] == "#" and
-                   max(abs(x-4), abs(y-4)) <= radius else "🤍")
-    for band in (4, 7, 10, 15):
-        yield draw(lambda x, y: "🤍" if HEART[y][x] == "." else
-                   ("🩷" if band <= x+y < band+3 else "❤️"))
-
-
-def bloom():
-    for top in range(8, 0, -1):
-        def flower(x, y):
-            if y < top:
-                return "🤍"
-            part = BUD[y][x]
-            if part == "s" or (x == 4 and top >= 5):
-                return "💚"
-            if part == "#":
-                return "🩷" if x == 4 or y == 1 else "❤️"
-            return "🤍"
-        yield draw(flower)
-    for lights in ({(0, 2), (7, 0)}, {(1, 0), (8, 3), (0, 5), (7, 5)}):
-        yield draw(lambda x, y: "✨" if (x, y) in lights else flower(x, y))
-
-
-def stars():
-    for t in range(5):
-        yield draw(lambda x, y: "⭐" if (x, y) == (8-t, t) else
-                   "✨" if x+y == 8 and t-3 <= y < t else "💙")
-    for radius in (1, 2, 3, 4, 3, 4):
-        yield draw(lambda x, y: "💛" if STAR[y][x] == "#" and
-                   max(abs(x-4), abs(y-4)) <= radius else "💙")
-
-
-def flames():
-    for t in range(10):
-        def flame(x, y):
-            h = 8-y
-            curve = (-1, 0, 1, 0)[(h+t) % 4] if h > 4 else 0
-            d = abs(x - 4 - curve)
-            if h > 2+t or d > (2, 3, 3, 3, 2, 1, 1, 0, 0)[h]:
-                return "🖤"
-            heat = h + d*2 + (x+t+h) % 3
-            return "💛" if heat <= 3 else ("🧡" if heat <= 7 else "❤️")
-        yield draw(flame)
-
-
-def waves():
-    for t in range(10):
-        def ocean(x, y):
-            level = (4, 3, 3, 4, 5, 6, 6, 5)[(x-t) % 8]
-            if (x, y) == (8-min(t, 8), (6, 5, 4, 2, 1, 1, 2, 4, 6, 7)[t]):
-                return "🐬"
-            if t >= 7 and (x, y) == (15-t, (4, 2, 1)[t-7]):
-                return "🐬"
-            if (x, y) == (7, 1):
-                return "☀️"
-            if y < level:
-                return "🤍"
-            return ("🩵", "💙", "💙", "💜")[min(3, y-level)]
-        yield draw(ocean)
-
-
-def party():
-    for height in (8, 6, 4):
-        yield draw(lambda x, y: "🚀" if (x, y) == (4, height) else
-                   "✨" if x == 4 and height < y <= height+2 else "🖤")
-    for radius in (1, 2, 3, 4, 5, 6, 4):
-        def spark(x, y):
-            a, b = abs(x-4), abs(y-4)
-            if a == b == 0:
-                return "🎉" if radius > 4 else "💛"
-            if not (a == b or a*b == 0):
-                return "🖤"
-            distance = radius - max(a, b)
-            return ("💜", "🩷", "💛", "✨")[distance] if 0 <= distance <= 3 else "🖤"
-        yield draw(spark)
-
-
-FRAMES = {"gogo": magic.FRAMES}
-FRAMES.update({name: tuple(fn()) for name, fn in (
-    ("pulse", hearts), ("bloom", bloom), ("star", stars),
-    ("fire", flames), ("wave", waves), ("party", party))})
 COMMANDS = {"/"+name: name for name in (*LABELS, "stopfx")}
-COMMANDS.update({"/magic": "gogo", "❤️ magic": "gogo", "❤ magic": "gogo"})
-MOVIE = Path(__file__).parent / "assets" / "magic.mp4"
+STEP = 0.30
 
 
 class Animator:
@@ -165,8 +45,6 @@ class Animator:
         for conn, chat, source, name in reversed(self.recent):
             if (conn, chat, source) != (connection, chat_id, mid):
                 continue
-            if name == "smooth":
-                return bool(message.get("animation"))
             if message.get("text") in FRAMES[name]:
                 return True
             self.cancel(connection, chat_id, {mid})
@@ -186,16 +64,7 @@ class Animator:
             if not source_id:
                 raise ApiError(400)
         key = (connection, chat_id)
-        film = name == "smooth"
-        if film:
-            try:
-                data = MOVIE.read_bytes()
-            except OSError:
-                raise ApiError(500) from None
-
         def first():
-            if film:
-                return self.api.send_effect(data, **target)
             method = "editMessageText" if "message_id" in target else "sendMessage"
             return self.api.call(method, text=FRAMES[name][0], **target)
 
@@ -212,8 +81,6 @@ class Animator:
             result = first()
         if connection and "message_id" in target:
             self.recent.append((*key, source_id, name))
-        if film:
-            return
         if "message_id" not in target:
             if not isinstance(result, dict) or not result.get("message_id"):
                 raise ApiError(400)
@@ -239,7 +106,7 @@ class Animator:
         for i, text in enumerate(FRAMES[name][1:]):
             delay = self.interval
             if delay is None:
-                delay = magic.DELAYS[i] if name == "gogo" else 0.26
+                delay = heart.DELAYS[i] if name == "gogo" else STEP
             # Count the time spent waiting for Telegram as part of this frame.
             # If a request ran late, never accumulate debt or skip a pattern.
             if stop.wait(max(0, started + max(delay, floor) - monotonic())):

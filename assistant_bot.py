@@ -11,6 +11,7 @@ from vault import DAY
 from animations import Animator, COMMANDS
 from wording import KINDS, PRIVACY, INVITE, AUTO_LABEL, AI_LABEL
 from menu import Menu
+from moderation import Moderation, COMMANDS as FILTER_COMMANDS
 
 _URGENT = re.compile(r"\b(?:срочно+|срочн(?:ая|ый|ое|ые)|срочняк)\b", re.I)
 
@@ -40,7 +41,7 @@ def label(obj):
     return " ".join((s or obj.get("username") or str(obj["id"])).split())[:45]
 
 
-class Bot(Menu):
+class Bot(Menu, Moderation):
     urgent_text = staticmethod(is_urgent)
 
     def __init__(self, api, vault, clock=time.time, ai=None, secretary=True):
@@ -122,6 +123,7 @@ class Bot(Menu):
         if s["conn"] and s["conn"] != b["id"]:
             self.disconnect()
         s["conn"] = b["id"]
+        self.update_delete_right((b.get("rights") or {}).get("can_delete_all_messages"))
         s["reply"] = bool((b.get("rights") or {}).get("can_reply", b.get("can_reply", False)))
         if not s["reply"]:
             self.fx.cancel(b["id"])
@@ -134,7 +136,7 @@ class Bot(Menu):
         for cid in list(self.s["chats"]):
             if not cid.startswith("d"):
                 self.forget(cid)
-        self.s.update(conn="", reply=False)
+        self.s.update(conn="", reply=False, can_delete=False, delete_wait=0)
         if self.s["route"] != "direct":
             self.stop()
             self.s.update(history=False, scope="selected")
@@ -197,6 +199,8 @@ class Bot(Menu):
             return "📍 Этот канал выключен. Открой «Где отвечать»."
         if not cid.startswith("d") and not (s["conn"] and s["reply"]):
             return "🔒 Нет права отвечать. Проверь подключение профиля."
+        if p.get("filter_since"):
+            return "🔇 Включено автоудаление входящих."
         if p.get("optout"):
             return "🔕 Собеседник отказался от автоответов."
         if p["mute"] or (s["scope"] != "all" and not p["allow"]):
@@ -310,6 +314,8 @@ class Bot(Menu):
             return
         if not outgoing and str(who.get("id")) != cid:
             return
+        if not outgoing and self.filter_incoming(cid, m, edit):
+            return
         self.handle(m, edit, cid, outgoing)
 
     def animate(self, name, chat_id, connection="", source_id=None):
@@ -340,6 +346,11 @@ class Bot(Menu):
         tail = fields[1] if len(fields) == 2 else ""
         # A forwarded command cannot authorize processing or change preferences.
         if cmd and (m.get("forward_origin") or m.get("external_reply")):
+            return
+        if cmd in FILTER_COMMANDS:
+            if (outgoing and not edit and raw.lower() == cmd and eligible(m)
+                    and -20 <= now-m.get("date", 0) <= 60 and not m.get("edit_date")):
+                self.filter_command(cid, m, cmd == "/mute", label(m["chat"]))
             return
         # Only a command typed by the owner can start an effect. It neither
         # snoozes the auto-responder nor enters chat history or the AI context.
